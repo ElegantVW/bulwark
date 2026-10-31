@@ -1,6 +1,6 @@
 ![Bulwark hero](assets/hero/bulwark.svg)
 
-# Bulwark — house ward + glass seal 🛡️
+# Bulwark — the lock 🛡️
 
 faeOS **host ward**: front-door network lock (**Aegis**), file photo (**Purity**),
 open windows (**Sentinel**), sneaky-stuff hunt (**Ward**).
@@ -104,6 +104,7 @@ Missing wall ⇒ **never** SAFE.
 bulwark                  # TUI
 bulwark status|ports|ward
 bulwark aegis show|status|apply <profile>|confirm|undo
+bulwark router status|sync|check|weave|unweave
 bulwark purity baseline|check
 bulwark install|uninstall [--purge]
 bulwark tour
