@@ -90,12 +90,14 @@ pub fn ensure_dirs() -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(d.join("sentinel"))?;
     std::fs::create_dir_all(d.join("logs"))?;
     std::fs::create_dir_all(d.join("aegis"))?;
+    std::fs::create_dir_all(d.join("router"))?;
     // If we created dirs as root under the user's tree, hand them back.
     chown_invoking_user(&d);
     chown_invoking_user(&d.join("purity"));
     chown_invoking_user(&d.join("sentinel"));
     chown_invoking_user(&d.join("logs"));
     chown_invoking_user(&d.join("aegis"));
+    chown_invoking_user(&d.join("router"));
     // Repair root-owned leftovers from older sudo apply.
     repair_aegis_ownership(&d.join("aegis"));
     Ok(d)
@@ -145,6 +147,21 @@ pub fn purity_baseline_path() -> PathBuf {
 
 pub fn sentinel_last_path() -> PathBuf {
     data_dir().join("sentinel").join("last.json")
+}
+
+/// Router config (speaker LAN subnet / face, optional speaker IP).
+pub fn router_config_path() -> PathBuf {
+    data_dir().join("router.json")
+}
+
+/// Last `router sync` record — what we actually installed, for status.
+pub fn router_sync_path() -> PathBuf {
+    data_dir().join("router").join("last_sync.json")
+}
+
+/// Extra LAN weaves (house AP) remembered between syncs.
+pub fn router_weaves_path() -> PathBuf {
+    data_dir().join("router").join("weaves.json")
 }
 
 pub fn tutorial_done_path() -> PathBuf {

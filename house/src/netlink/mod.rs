@@ -59,6 +59,7 @@ pub const NFTA_META_KEY: u16 = 2;
 pub const NFT_META_NFPROTO: u32 = 15;
 pub const NFT_META_L4PROTO: u32 = 16;
 pub const NFT_META_IIFNAME: u32 = 6;
+pub const NFT_META_OIFNAME: u32 = 7;
 
 // cmp
 pub const NFTA_CMP_SREG: u16 = 1;
@@ -98,6 +99,16 @@ pub const NFT_CT_STATE: u32 = 0;
 pub const CT_STATE_ESTABLISHED: u32 = 2;
 pub const CT_STATE_RELATED: u32 = 4;
 
+// nat — uapi: NFTA_NAT_TYPE=1, NFTA_NAT_REG_ADDR_MIN=2,
+// NFTA_NAT_REG_PROTO_MIN=3, NFTA_NAT_FLAGS=4; enum nft_nat_types.
+pub const NFTA_NAT_TYPE: u16 = 1;
+pub const NFTA_NAT_REG_ADDR_MIN: u16 = 2;
+pub const NFTA_NAT_REG_PROTO_MIN: u16 = 3;
+pub const NFTA_NAT_FLAGS: u16 = 4;
+pub const NFT_NAT_SNAT: u32 = 0;
+pub const NFT_NAT_DNAT: u32 = 1;
+pub const NFT_NAT_MASQUERADE: u32 = 2;
+
 // bitwise for ct state mask match - simplify with cmp on state register after ct load
 
 // registers
@@ -109,6 +120,7 @@ pub const NFT_REG_2: u32 = 2;
 pub const NF_INET_LOCAL_IN: u32 = 1;
 pub const NF_INET_LOCAL_OUT: u32 = 3;
 pub const NF_INET_FORWARD: u32 = 2;
+pub const NF_INET_POST_ROUTING: u32 = 4;
 
 // family
 pub const NFPROTO_UNSPEC: u8 = 0;
@@ -272,7 +284,7 @@ impl Netlink {
             let (ack_this_recv, first_err) = scan_replies(&rbuf[..n as usize])?;
             if let Some(e) = first_err {
                 return Err(io::Error::from_raw_os_error(-e))
-                    .context("kernel rejected the Aegis batch");
+                    .context("kernel rejected the nf_tables batch");
             }
             if ack_this_recv {
                 saw_ack = true;
@@ -469,7 +481,7 @@ fn parse_ack(buf: &[u8]) -> Result<()> {
                 let err = i32::from_ne_bytes(ebytes);
                 if err != 0 {
                     let e = io::Error::from_raw_os_error(-err);
-                    return Err(e).context("kernel rejected an Aegis message");
+                    return Err(e).context("kernel rejected an nf_tables message");
                 }
             }
             return Ok(());
@@ -522,11 +534,14 @@ pub fn msg_del_table(seq: u32, family: u8, name: &str) -> Vec<u8> {
     )
 }
 
-pub fn msg_new_base_chain(
+/// NEWCHAIN with an explicit chain type (`"filter"` or `"nat"`).
+/// Nat chains must carry type "nat"; filter hooks carry "filter".
+pub fn msg_new_chain(
     seq: u32,
     family: u8,
     table: &str,
     chain: &str,
+    chain_type: &str,
     hooknum: u32,
     priority: i32,
     policy: u32,
@@ -534,7 +549,7 @@ pub fn msg_new_base_chain(
     let mut payload = Vec::new();
     payload.extend(nla_put_str(NFTA_CHAIN_TABLE, table));
     payload.extend(nla_put_str(NFTA_CHAIN_NAME, chain));
-    payload.extend(nla_put_str(NFTA_CHAIN_TYPE, "filter"));
+    payload.extend(nla_put_str(NFTA_CHAIN_TYPE, chain_type));
     // nested hook
     let mut hook = Vec::new();
     hook.extend(nla_put_u32(NFTA_HOOK_HOOKNUM, hooknum));
@@ -550,6 +565,18 @@ pub fn msg_new_base_chain(
         0,
         &payload,
     )
+}
+
+pub fn msg_new_base_chain(
+    seq: u32,
+    family: u8,
+    table: &str,
+    chain: &str,
+    hooknum: u32,
+    priority: i32,
+    policy: u32,
+) -> Vec<u8> {
+    msg_new_chain(seq, family, table, chain, "filter", hooknum, priority, policy)
 }
 
 /// Expression list builder helpers for simple rules.
@@ -650,6 +677,13 @@ pub fn expr_meta_iifname(reg: u32) -> Vec<u8> {
     expr("meta", &data)
 }
 
+pub fn expr_meta_oifname(reg: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend(nla_put_u32(NFTA_META_DREG, reg));
+    data.extend(nla_put_u32(NFTA_META_KEY, NFT_META_OIFNAME));
+    expr("meta", &data)
+}
+
 pub fn expr_cmp_eq_str(reg: u32, s: &str) -> Vec<u8> {
     let mut data = Vec::new();
     data.extend(nla_put_u32(NFTA_CMP_SREG, reg));
@@ -691,6 +725,24 @@ pub fn expr_bitwise_and_u32(sreg: u32, dreg: u32, mask: u32) -> Vec<u8> {
     expr("bitwise", &data)
 }
 
+/// bitwise AND for **network-order** registers (payload-loaded addresses
+/// come out in wire/BE order): the mask travels big-endian so the bytes
+/// line up. Use the plain `expr_bitwise_and_u32` for host-order values
+/// such as the ct state register.
+pub fn expr_bitwise_and_u32_be(sreg: u32, dreg: u32, mask: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend(nla_put_u32(NFTA_BITWISE_SREG, sreg));
+    data.extend(nla_put_u32(NFTA_BITWISE_DREG, dreg));
+    data.extend(nla_put_u32(NFTA_BITWISE_LEN, 4));
+    let mut m = Vec::new();
+    m.extend(nla_put(NFTA_DATA_VALUE, &mask.to_be_bytes()));
+    data.extend(nla_nested(NFTA_BITWISE_MASK, &m));
+    let mut x = Vec::new();
+    x.extend(nla_put(NFTA_DATA_VALUE, &0u32.to_be_bytes()));
+    data.extend(nla_nested(NFTA_BITWISE_XOR, &x));
+    expr("bitwise", &data)
+}
+
 pub fn expr_cmp_neq_u32(reg: u32, val: u32) -> Vec<u8> {
     let mut data = Vec::new();
     data.extend(nla_put_u32(NFTA_CMP_SREG, reg));
@@ -701,10 +753,28 @@ pub fn expr_cmp_neq_u32(reg: u32, val: u32) -> Vec<u8> {
     expr("cmp", &data)
 }
 
+/// NAT expression (snat/dnat). Masquerade is a separate `masq` expr.
+pub fn expr_nat(reg_addr_min: u32, reg_proto_min: u32, nat_type: u32, flags: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend(nla_put_u32(NFTA_NAT_TYPE, nat_type));
+    data.extend(nla_put_u32(NFTA_NAT_REG_ADDR_MIN, reg_addr_min));
+    data.extend(nla_put_u32(NFTA_NAT_REG_PROTO_MIN, reg_proto_min));
+    data.extend(nla_put_u32(NFTA_NAT_FLAGS, flags));
+    expr("nat", &data)
+}
+
+/// Kernel expression name is `masq` (`nft_masq`, alias `nft-expr-masq`).
+/// `nat` with type MASQUERADE is EOPNOTSUPP — that flavour is not nft_nat.
+pub fn expr_nat_masquerade() -> Vec<u8> {
+    expr("masq", &[])
+}
+
 fn expr(name: &str, data: &[u8]) -> Vec<u8> {
     let mut e = Vec::new();
     e.extend(nla_put_str(NFTA_EXPR_NAME, name));
-    e.extend(nla_nested(NFTA_EXPR_DATA, data));
+    if !data.is_empty() {
+        e.extend(nla_nested(NFTA_EXPR_DATA, data));
+    }
     // wrap as list elem
     nla_nested(NFTA_LIST_ELEM, &e)
 }

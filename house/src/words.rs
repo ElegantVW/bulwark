@@ -4,6 +4,7 @@
 use crate::aegis;
 use crate::paths;
 use crate::purity::{self, Finding as PurityFinding};
+use crate::router;
 use crate::sentinel::{self, Listener};
 use crate::ward::{self, Finding as WardFinding};
 use std::fs;
@@ -381,6 +382,129 @@ pub fn tutorial_done() -> bool {
 pub fn mark_tutorial_done() {
     let _ = paths::ensure_dirs();
     let _ = fs::write(paths::data_dir().join("tutorial.done"), b"1\n");
+}
+
+/// One honest line about the speaker-LAN router for the home screen.
+pub fn router_summary_line() -> String {
+    match router::router_status() {
+        Ok(r) => {
+            let state = match r.rules_state {
+                aegis::TableState::Exists => "on",
+                aegis::TableState::Missing => "off",
+                aegis::TableState::Unknown => "unknown",
+            };
+            match r.wan {
+                Some(w) => format!(
+                    "{} — speaker LAN NAT {state} (WAN face {})",
+                    r.lan_net, w.iface
+                ),
+                None => "no default route — speaker LAN NAT not possible".into(),
+            }
+        }
+        Err(_) => "speaker LAN NAT: unknown".into(),
+    }
+}
+
+/// Plain sentences for `bulwark router status`.
+pub fn router_lines(r: &router::RouterReport) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("✦ Router — speaker LAN NAT".into());
+    lines.push(format!("  lan:      {} on {}", r.lan_net, r.lan_iface));
+    for w in &r.weaves {
+        lines.push(format!("  weave:    {} on {}", w.net, w.iface));
+    }
+    match &r.wan {
+        Some(w) => {
+            let gw = w
+                .gateway
+                .map(|g| g.to_string())
+                .unwrap_or_else(|| "?".into());
+            if w.iface == r.lan_iface {
+                lines.push(format!(
+                    "  wan:      {w} (gateway {gw}) — same face as the speaker LAN (one cable, two subnets)"
+                ));
+            } else {
+                lines.push(format!("  wan:      {} (gateway {})", w.iface, gw));
+            }
+        }
+        None => {
+            lines.push("  wan:      UNKNOWN — no default route (is the router up?)".into());
+        }
+    }
+    lines.push(format!(
+        "  rules:    {}",
+        match r.rules_state {
+            aegis::TableState::Exists => "ON — bulwark_router table is in the kernel",
+            aegis::TableState::Missing => {
+                "OFF — no router table in the kernel (sudo bulwark router sync)"
+            }
+            aegis::TableState::Unknown => {
+                "UNKNOWN — need permission to check (sudo bulwark router status)"
+            }
+        }
+    ));
+    lines.push(format!(
+        "  forward:  {}",
+        match r.ip_forward {
+            Some(true) => "on — packets may move between faces",
+            Some(false) => "off — the speaker LAN cannot reach the WAN",
+            None => "UNKNOWN — could not read ip_forward",
+        }
+    ));
+    if let Some(last) = &r.last_sync {
+        if r.stale_wan {
+            lines.push(format!(
+                "  note:     last sync was for {} — the WAN face moved, run: sudo bulwark router sync",
+                last.wan_iface
+            ));
+        } else {
+            lines.push(format!(
+                "  synced:   for {} (at {})",
+                last.wan_iface, last.ts
+            ));
+        }
+    } else if r.rules_state == aegis::TableState::Missing {
+        lines.push("  next:     sudo bulwark router sync".into());
+    }
+    lines
+}
+
+/// Plain sentences for `bulwark router check`.
+pub fn speaker_lines(p: &router::SpeakerProbe) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("✦ Speaker probe".into());
+    match p.speaker_ip {
+        Some(ip) => lines.push(format!(
+            "  speaker:  {} (HEOS CLI door {})",
+            ip, router::HEOS_CLI_PORT
+        )),
+        None => lines.push("  speaker: UNKNOWN — no speaker_ip in the router config".into()),
+    }
+    match p.speaker_in_lan {
+        Some(false) => lines.push(
+            "  note:     the speaker IP is outside the speaker LAN — check the router config".into(),
+        ),
+        _ => {}
+    }
+    if p.speaker_ip.is_none() {
+        lines.push("  arp:      UNKNOWN — no speaker_ip to look for".into());
+    } else if let Some(a) = &p.arp {
+        lines.push(format!("  arp:      seen on {} as {}", a.iface, a.hw));
+    } else {
+        lines.push(
+            "  arp:      no answer on the speaker LAN (unplugged, asleep, or wrong VLAN)".into(),
+        );
+    }
+    lines.push(format!(
+        "  lan:      {} host(s) answered ARP on the speaker LAN",
+        p.lan_arp_seen
+    ));
+    match p.reachable {
+        Some(true) => lines.push("  reach:    HEOS CLI answers — the speaker is awake".into()),
+        Some(false) => lines.push("  reach:    no answer on the HEOS CLI door".into()),
+        None => lines.push("  reach:    UNKNOWN — no speaker_ip to probe".into()),
+    }
+    lines
 }
 
 #[cfg(test)]

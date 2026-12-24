@@ -5,6 +5,7 @@ mod aegis;
 mod netlink;
 mod paths;
 mod purity;
+mod router;
 mod sentinel;
 mod tui;
 mod tutorial;
@@ -41,6 +42,11 @@ enum Commands {
     Aegis {
         #[command(subcommand)]
         action: AegisCmd,
+    },
+    /// LAN NAT (speaker subnet + house-AP weaves)
+    Router {
+        #[command(subcommand)]
+        action: RouterCmd,
     },
     /// File integrity
     Purity {
@@ -103,6 +109,30 @@ enum PurityCmd {
     Check,
 }
 
+#[derive(Subcommand, Debug)]
+enum RouterCmd {
+    /// Install/refresh NAT rules (speaker LAN + remembered weaves)
+    Sync,
+    /// Show NAT state
+    Status,
+    /// Probe the speaker on the LAN
+    Check,
+    /// Remember an extra LAN (house AP) and raise masquerade when WAN is up
+    Weave {
+        /// LAN face that carries this net (e.g. wlp41s0)
+        #[arg(long)]
+        iface: String,
+        /// CIDR, e.g. 192.168.42.0/24
+        #[arg(long)]
+        net: String,
+    },
+    /// Forget an extra LAN weave
+    Unweave {
+        #[arg(long)]
+        net: String,
+    },
+}
+
 fn main() {
     if let Err(e) = real_main() {
         report_err(&e);
@@ -143,16 +173,28 @@ fn humanize_err(full: &str) -> (String, Option<&'static str>) {
             Some("bulwark aegis apply desktop"),
         );
     }
-    if l.contains("could not raise the wall") || l.contains("kernel rejected") {
-        return (
-            "Aegis could not raise the wall".into(),
-            Some("try again, or FAE_DEBUG=1 bulwark aegis apply desktop"),
-        );
-    }
     if l.contains("no confirmed policy") {
         return (
             "no kept wall to restore".into(),
             Some("bulwark aegis apply desktop && bulwark aegis confirm"),
+        );
+    }
+    if l.contains("no default route") {
+        return (
+            "no WAN face found — no default route".into(),
+            Some("check the cable / router, then: sudo bulwark router sync"),
+        );
+    }
+    if l.contains("router table") || l.contains("router sync") || l.contains("router weave") {
+        return (
+            "Router could not touch the kernel table".into(),
+            Some("try again with sudo: sudo bulwark router sync"),
+        );
+    }
+    if l.contains("could not raise the wall") || l.contains("kernel rejected") {
+        return (
+            "Aegis could not raise the wall".into(),
+            Some("try again, or FAE_DEBUG=1 bulwark aegis apply desktop"),
         );
     }
     if l.contains("engine not built") {
@@ -173,6 +215,7 @@ fn real_main() -> Result<()> {
         Commands::Status => cmd_status(),
         Commands::Ports | Commands::Sentinel => cmd_ports(),
         Commands::Aegis { action } => cmd_aegis(action),
+        Commands::Router { action } => cmd_router(action),
         Commands::Purity { action } => cmd_purity(action),
         Commands::Ward => {
             print!("{}", ward::format_findings(&ward::hunt()));
@@ -218,6 +261,7 @@ fn cmd_status() -> Result<()> {
         println!("  note:     {public} window(s) strangers could knock on");
     }
     println!("  data:     {}", paths::data_dir().display());
+    println!("  Router:   {}", words::router_summary_line());
     if p.mood == words::Mood::Safe {
         println!("  (wall ON, photo OK, no stranger magic doors)");
     } else if matches!(
@@ -479,6 +523,69 @@ fn deadman_spawn(secs: u64, marker: PathBuf) -> Result<()> {
     // detach
     child.spawn()?;
     Ok(())
+}
+
+fn cmd_router(action: RouterCmd) -> Result<()> {
+    let _ = paths::ensure_dirs()?;
+    match action {
+        RouterCmd::Sync => {
+            // Kernel NAT rules need root — ask for a password via sudo
+            // (never stored).
+            if !paths::euid_root() {
+                return elevate_and_reexec(&["router", "sync"]);
+            }
+            let res = router::router_sync()?;
+            println!("✦ {}", res.message);
+            if res.ip_forward_changed {
+                println!("  ip_forward turned on (packets may move between faces)");
+            }
+            println!("  table:    {} (face {})", res.table, res.wan_iface);
+            print!("{}", res.ruleset);
+            println!("  (running sync again is safe — same end state)");
+            Ok(())
+        }
+        RouterCmd::Status => {
+            let report = router::router_status()?;
+            for line in words::router_lines(&report) {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        RouterCmd::Check => {
+            let probe = router::router_check()?;
+            for line in words::speaker_lines(&probe) {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        RouterCmd::Weave { iface, net } => {
+            if !paths::euid_root() {
+                return elevate_and_reexec(&["router", "weave", "--iface", &iface, "--net", &net]);
+            }
+            let res = router::router_weave(&iface, &net)?;
+            println!("✦ {}", res.message);
+            if res.ip_forward_changed {
+                println!("  ip_forward turned on (packets may move between faces)");
+            }
+            if !res.wan_iface.is_empty() {
+                println!("  table:    {} (face {})", res.table, res.wan_iface);
+                print!("{}", res.ruleset);
+            }
+            Ok(())
+        }
+        RouterCmd::Unweave { net } => {
+            if !paths::euid_root() {
+                return elevate_and_reexec(&["router", "unweave", "--net", &net]);
+            }
+            let res = router::router_unweave(&net)?;
+            println!("✦ {}", res.message);
+            if !res.wan_iface.is_empty() {
+                println!("  table:    {} (face {})", res.table, res.wan_iface);
+                print!("{}", res.ruleset);
+            }
+            Ok(())
+        }
+    }
 }
 
 fn cmd_purity(action: PurityCmd) -> Result<()> {
