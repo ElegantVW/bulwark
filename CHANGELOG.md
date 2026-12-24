@@ -23,8 +23,10 @@
   guessed. Ephemeral-range UDP (resolvers, QUIC) is filtered as noise; TCP
   on the same range stays journaled (that is what a reverse shell looks
   like). `bulwark install` now also installs the `bulwark-watch.service`
-  user service; the log is hard-capped (4 MB per file, 3 generations) — the
-  journal can never be the reason a nearly-full disk fills.
+  user service. Retention is the user's choice: `bulwark watch --max-mb N
+  --generations M` (defaults 4 MB × 3 ≈ 12 MB worst case — sized for burst
+  protection on a nearly-full disk; a quiet machine writes a few MB a
+  *year*, so raising it for a year of history costs little).
 - **TUI: menu 8 "Ports".** Pick a listening window, `o` to open, `x` to
   close, `l` to read the journal tail. Same CLI path, same deadman.
 - Honesty note (TRUST): a journal line says what changed, who owned it,

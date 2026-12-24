@@ -42,6 +42,12 @@ enum Commands {
         /// Seconds between listener scans
         #[arg(long, default_value_t = watch::DEFAULT_INTERVAL_SECS)]
         interval: u64,
+        /// Journal file cap in MB before rotation
+        #[arg(long, default_value_t = watch::DEFAULT_MAX_MB)]
+        max_mb: u64,
+        /// Old journal generations kept (ports.jsonl.1, .2, …)
+        #[arg(long, default_value_t = watch::DEFAULT_GENERATIONS)]
+        generations: u32,
     },
     /// Sentinel snapshot once
     Sentinel,
@@ -282,9 +288,17 @@ fn real_main() -> Result<()> {
     match cli.cmd.unwrap_or(Commands::Tui) {
         Commands::Status => cmd_status(),
         Commands::Ports | Commands::Sentinel => cmd_ports(),
-        Commands::Watch { interval } => {
-            watch::watch_loop(Duration::from_secs(interval.max(1)))
-        }
+        Commands::Watch {
+            interval,
+            max_mb,
+            generations,
+        } => watch::watch_loop_ret(
+            Duration::from_secs(interval.max(1)),
+            &watch::Retention {
+                max_bytes: max_mb.max(1) * 1024 * 1024,
+                keep: generations.max(1),
+            },
+        ),
         Commands::Aegis { action } => cmd_aegis(action),
         Commands::Router { action } => cmd_router(action),
         Commands::Purity { action } => cmd_purity(action),

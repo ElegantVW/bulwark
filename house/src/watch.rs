@@ -25,8 +25,29 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const DEFAULT_INTERVAL_SECS: u64 = 5;
-pub const ROTATE_BYTES: u64 = 4 * 1024 * 1024;
-pub const ROTATE_KEEP: u32 = 3;
+/// Default journal caps: 4 MB per file, 3 old generations. Quiet machines
+/// write a few MB a *year*; the caps exist for bursts (a honeypot being
+/// scanned, a chatty app), not for steady state. Override per run:
+/// `bulwark watch --max-mb 64 --generations 12`.
+pub const DEFAULT_MAX_MB: u64 = 4;
+pub const DEFAULT_GENERATIONS: u32 = 3;
+
+/// Journal retention, configurable so a year of history is a choice,
+/// not an accident of a constant.
+#[derive(Debug, Clone, Copy)]
+pub struct Retention {
+    pub max_bytes: u64,
+    pub keep: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_MB * 1024 * 1024,
+            keep: DEFAULT_GENERATIONS,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortEvent {
@@ -69,11 +90,15 @@ impl PortEvent {
 pub type ConnSizes = std::collections::BTreeMap<(String, u16), (u64, u64)>;
 
 pub fn append_event(path: &Path, ev: &PortEvent) -> Result<()> {
+    append_event_ret(path, ev, &Retention::default())
+}
+
+pub fn append_event_ret(path: &Path, ev: &PortEvent, ret: &Retention) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         crate::paths::chown_invoking_user(parent);
     }
-    rotate_if_needed(path);
+    rotate_if_needed_ret(path, ret);
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(f, "{}", ev.to_jsonl())?;
     crate::paths::chown_invoking_user(path);
@@ -81,17 +106,19 @@ pub fn append_event(path: &Path, ev: &PortEvent) -> Result<()> {
 }
 
 /// Shift ports.jsonl → .1 → .2 → … once the live file outgrows its cap.
-pub fn rotate_if_needed(path: &Path) {
-    let over = fs::metadata(path).map(|m| m.len() > ROTATE_BYTES).unwrap_or(false);
+pub fn rotate_if_needed_ret(path: &Path, ret: &Retention) {
+    let over = fs::metadata(path)
+        .map(|m| m.len() > ret.max_bytes)
+        .unwrap_or(false);
     if !over {
         return;
     }
     // drop the oldest generation
-    let oldest = gen_path(path, ROTATE_KEEP);
+    let oldest = gen_path(path, ret.keep);
     if oldest.is_file() {
         let _ = fs::remove_file(&oldest);
     }
-    for gen in (1..ROTATE_KEEP).rev() {
+    for gen in (1..ret.keep).rev() {
         let from = gen_path(path, gen);
         if from.is_file() {
             let _ = fs::rename(&from, gen_path(path, gen + 1));
@@ -156,13 +183,24 @@ pub fn listener_events(list: &[Listener], sizes: &ConnSizes, event: &str, why: &
 /// One watch tick: diff current listeners against the previous set and log
 /// what appeared or vanished. Returns how many events were written.
 pub fn watch_once(prev: &mut BTreeSet<String>, why: &str) -> Result<usize> {
-    let cur: Vec<Listener> = sentinel::scan_listeners().into_iter().filter(journalable).collect();
+    watch_once_ret(prev, why, &Retention::default())
+}
+
+pub fn watch_once_ret(
+    prev: &mut BTreeSet<String>,
+    why: &str,
+    ret: &Retention,
+) -> Result<usize> {
+    let cur: Vec<Listener> = sentinel::scan_listeners()
+        .into_iter()
+        .filter(journalable)
+        .collect();
     let cur_keys = listener_keys(&cur);
     let sizes = parse_conntrack();
     let mut n = 0usize;
     let path = crate::paths::ports_log_path();
     let mut emit = |ev: PortEvent| -> Result<()> {
-        append_event(&path, &ev)?;
+        append_event_ret(&path, &ev, ret)?;
         n += 1;
         Ok(())
     };
@@ -206,6 +244,10 @@ pub fn watch_once(prev: &mut BTreeSet<String>, why: &str) -> Result<usize> {
 
 /// Continuous journal loop. Runs until killed (systemd service friendly).
 pub fn watch_loop(interval: Duration) -> Result<()> {
+    watch_loop_ret(interval, &Retention::default())
+}
+
+pub fn watch_loop_ret(interval: Duration, ret: &Retention) -> Result<()> {
     crate::paths::ensure_dirs()?;
     let mut prev = listener_keys(&sentinel::scan_listeners());
     // the first pass is a baseline, not a flood of "open" lines
@@ -213,7 +255,7 @@ pub fn watch_loop(interval: Duration) -> Result<()> {
     let _ = sentinel::save_snapshot(&crate::paths::sentinel_last_path(), &snap);
     loop {
         std::thread::sleep(interval);
-        if let Err(e) = watch_once(&mut prev, "sentinel-diff") {
+        if let Err(e) = watch_once_ret(&mut prev, "sentinel-diff", ret) {
             eprintln!("bulwark watch: {e:#}");
             std::thread::sleep(Duration::from_secs(5));
         }
@@ -381,29 +423,26 @@ mod tests {
 
     #[test]
     fn rotation_keeps_capped_generations() {
-        let dir = std::env::temp_dir().join(format!("bulwark-watch-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let live = dir.join("ports.jsonl");
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::create_dir_all(&dir);
-        fs::write(&live, "x".repeat(16)).unwrap();
-        let saved = ROTATE_BYTES;
-        // tiny cap for the test via a shim: rotate uses the const, so test the
-        // generation shifting directly by faking an oversized live file.
-        let _ = saved;
-        // simulate: .1 exists, live over cap → shift
         let big = std::env::temp_dir().join("bulwark-rotate-live");
+        let ret = Retention {
+            max_bytes: 16,
+            keep: 3,
+        };
         let _ = fs::remove_file(gen_path(&big, 1));
         let _ = fs::remove_file(gen_path(&big, 2));
-        fs::write(&big, "x".repeat(ROTATE_BYTES as usize + 1)).unwrap();
+        fs::write(&big, "x".repeat(17)).unwrap();
         fs::write(gen_path(&big, 1), "old-1").unwrap();
-        rotate_if_needed(&big);
+        rotate_if_needed_ret(&big, &ret);
         assert!(!big.is_file(), "live moved away");
-        assert_eq!(fs::read_to_string(gen_path(&big, 1)).unwrap(), "x".repeat(ROTATE_BYTES as usize + 1));
+        assert_eq!(fs::read_to_string(gen_path(&big, 1)).unwrap(), "x".repeat(17));
         assert_eq!(fs::read_to_string(gen_path(&big, 2)).unwrap(), "old-1");
+        // under the cap: nothing moves
+        fs::write(&big, "small").unwrap();
+        rotate_if_needed_ret(&big, &ret);
+        assert_eq!(fs::read_to_string(&big).unwrap(), "small");
         let _ = fs::remove_file(gen_path(&big, 1));
         let _ = fs::remove_file(gen_path(&big, 2));
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&big);
     }
 
     #[test]
