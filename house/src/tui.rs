@@ -3,8 +3,10 @@
 
 use crate::paths;
 use crate::purity;
+use crate::sentinel;
 use crate::tutorial;
 use crate::ward;
+use crate::watch;
 use crate::words::{self, Posture};
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -31,6 +33,7 @@ const HOME_MENU: &[&str] = &[
     "5  Release Aegis — open the front door / undo",
     "6  Keep watching (install helper)",
     "7  Tour — short tutorial",
+    "8  Ports — open or close a window (may need password)",
     "?  Help",
 ];
 
@@ -41,6 +44,7 @@ enum Screen {
     Purity,
     Ward,
     Sentinel,
+    Ports,
     AegisOnConfirm,
     AegisOffConfirm,
     AegisDeadman,
@@ -88,6 +92,7 @@ pub fn run() -> Result<()> {
             Screen::Purity => draw_purity(&mut cache, sel, &flash),
             Screen::Ward => draw_ward(&mut cache, list_sel, list_scroll, &flash),
             Screen::Sentinel => draw_sentinel(&mut cache, list_sel, list_scroll),
+            Screen::Ports => draw_ports(&mut cache, list_sel, list_scroll, &flash),
             Screen::AegisOnConfirm => page(
                 "Bulwark ✦ Aegis",
                 "front-door lock (who can knock)",
@@ -172,7 +177,7 @@ pub fn run() -> Result<()> {
                         }
                     }
                 }
-                Key::Char(c @ '1'..='7') => {
+                Key::Char(c @ '1'..='8') => {
                     let i = (c as u8 - b'1') as usize;
                     sel = i;
                     activate_home(i, &mut screen, &mut flash, &mut msg_lines, &mut term)?;
@@ -290,6 +295,49 @@ pub fn run() -> Result<()> {
                         if list_sel >= list_scroll + vis {
                             list_scroll = list_sel + 1 - vis;
                         }
+                    }
+                    _ => {}
+                }
+            }
+            Screen::Ports => {
+                let listeners = cache.listeners();
+                let n = listeners.len().max(1);
+                match key {
+                    Key::Char('q') | Key::Ctrl('c') => break,
+                    Key::Esc | Key::Char('b') | Key::Left => {
+                        screen = Screen::Home;
+                        sel = 0;
+                    }
+                    Key::Up | Key::Char('k') => {
+                        list_sel = list_sel.saturating_sub(1);
+                        if list_sel < list_scroll {
+                            list_scroll = list_sel;
+                        }
+                    }
+                    Key::Down | Key::Char('j') => {
+                        if list_sel + 1 < n {
+                            list_sel += 1;
+                        }
+                        let vis = 10usize;
+                        if list_sel >= list_scroll + vis {
+                            list_scroll = list_sel + 1 - vis;
+                        }
+                    }
+                    Key::Char('o') | Key::Char('x') => {
+                        let open = key == Key::Char('o');
+                        if let Some(l) = listeners.get(list_sel) {
+                            flash = run_port_change(open, l);
+                            cache.invalidate_listeners();
+                        } else {
+                            flash = "Nothing selected.".into();
+                        }
+                    }
+                    Key::Enter | Key::Char('l') => {
+                        msg_lines = vec!["Port journal — newest last".into(), String::new()]
+                            .into_iter()
+                            .chain(watch::tail_lines(12))
+                            .collect();
+                        screen = Screen::Message;
                     }
                     _ => {}
                 }
@@ -464,6 +512,7 @@ fn activate_home(
             *flash = "Tour finished — try 1 for a Purity photo.".into();
         }
         7 => *screen = Screen::Help,
+        8 => *screen = Screen::Ports,
         _ => {}
     }
     Ok(())
@@ -644,6 +693,71 @@ fn draw_sentinel(cache: &mut ScanCache, list_sel: usize, scroll: usize) -> Strin
     )
 }
 
+fn draw_ports(cache: &mut ScanCache, list_sel: usize, scroll: usize, flash: &str) -> String {
+    let listeners = cache.listeners();
+    let mut lines = vec![
+        "Ports — choose a window to open or close (every change lands in the journal)".into(),
+        "o = open a port · x = close a port · l/enter = journal tail".into(),
+        "".into(),
+    ];
+    if listeners.is_empty() {
+        lines.push("No listening windows right now.".into());
+    }
+    let vis = 10usize;
+    let end = (scroll + vis).min(listeners.len());
+    for (i, l) in listeners.iter().enumerate().skip(scroll).take(end - scroll) {
+        let face = words::bind_face_label(&l.local);
+        let who = l.comm.as_deref().unwrap_or("?");
+        let line = format!(
+            "  {:<5} {:<22} {:<12} pid {:<6} {who}",
+            l.proto, l.local, face,
+            l.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+        );
+        if i == list_sel {
+            lines.push(format!("{REV}{line}{SGR0}"));
+        } else {
+            lines.push(line);
+        }
+    }
+    lines.push(String::new());
+    if !flash.is_empty() {
+        lines.push(format!("{OK}{flash}{RESET}"));
+    }
+    lines.push(format!(
+        "  journal: {}",
+        paths::ports_log_path().display()
+    ));
+    page(
+        "Bulwark ✦ Ports",
+        words::plain_name("Ports"),
+        &lines,
+        "↑↓ select · o open · x close · l journal · esc back",
+    )
+}
+
+/// Ask Aegis to open/close one port via the CLI (self-elevates; password is
+/// sudo's business). The change — success or not — is journaled by the
+/// command itself; the flash only mirrors what happened.
+fn run_port_change(open: bool, l: &sentinel::Listener) -> String {
+    let port = match l.local.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) {
+        Some(p) => p.to_string(),
+        None => return "Could not read the port from the window.".into(),
+    };
+    let verb = if open { "open" } else { "close" };
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bulwark"));
+    let status = Command::new(&exe)
+        .args(["aegis", "port", verb, &l.proto, &port])
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            format!("Port {verb} applied — {proto} {port}. Confirm to keep it.", proto = l.proto)
+        }
+        _ => format!(
+            "Port {verb} did not go through — password cancelled, or no wall is raised yet."
+        ),
+    }
+}
+
 /// TTL cache for the expensive full-system scans. Every screen redraw used
 /// to re-run the ward hunt (/proc environ walk), a full purity re-hash, and
 /// a /proc fd walk — per keystroke. Now: at most once per REFRESH.
@@ -652,6 +766,7 @@ struct ScanCache {
     posture: Option<(std::time::Instant, Posture)>,
     ward: Option<(std::time::Instant, Vec<ward::Finding>)>,
     sentinel: Option<(std::time::Instant, Vec<String>)>,
+    listeners: Option<(std::time::Instant, Vec<sentinel::Listener>)>,
     purity: Option<(
         std::time::Instant,
         Option<std::time::SystemTime>,
@@ -667,6 +782,7 @@ impl ScanCache {
             posture: None,
             ward: None,
             sentinel: None,
+            listeners: None,
             purity: None,
         }
     }
@@ -699,6 +815,27 @@ impl ScanCache {
 
     fn invalidate_ward(&mut self) {
         self.ward = None;
+    }
+
+    /// Structured listener rows for the Ports screen (open/close needs the
+    /// proto + port, not just display strings).
+    fn listeners(&mut self) -> Vec<sentinel::Listener> {
+        let fresh = self
+            .listeners
+            .as_ref()
+            .map(|(t, _)| self.fresh(t))
+            .unwrap_or(false);
+        if fresh {
+            self.listeners.as_ref().unwrap().1.clone()
+        } else {
+            let l = sentinel::scan_listeners();
+            self.listeners = Some((std::time::Instant::now(), l.clone()));
+            l
+        }
+    }
+
+    fn invalidate_listeners(&mut self) {
+        self.listeners = None;
     }
 
     fn invalidate_purity(&mut self) {

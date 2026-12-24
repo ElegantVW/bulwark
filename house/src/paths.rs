@@ -149,6 +149,16 @@ pub fn sentinel_last_path() -> PathBuf {
     data_dir().join("sentinel").join("last.json")
 }
 
+/// Continuous port activity journal (watch.rs), JSONL, rotated.
+pub fn ports_log_path() -> PathBuf {
+    data_dir().join("logs").join("ports.jsonl")
+}
+
+/// User-created Aegis profiles (`aegis profile new`); applied like bundled ones.
+pub fn user_profile_path(name: &str) -> PathBuf {
+    data_dir().join("aegis").join("profiles").join(format!("{name}.aegis"))
+}
+
 /// Router config (speaker LAN subnet / face, optional speaker IP).
 pub fn router_config_path() -> PathBuf {
     data_dir().join("router.json")

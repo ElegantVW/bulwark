@@ -10,6 +10,7 @@ mod sentinel;
 mod tui;
 mod tutorial;
 mod ward;
+mod watch;
 mod words;
 
 use anyhow::{bail, Context, Result};
@@ -36,6 +37,12 @@ enum Commands {
     Status,
     /// Listening sockets + owning processes (/proc only)
     Ports,
+    /// Continuous port activity journal (open/close of windows, who + when)
+    Watch {
+        /// Seconds between listener scans
+        #[arg(long, default_value_t = watch::DEFAULT_INTERVAL_SECS)]
+        interval: u64,
+    },
     /// Sentinel snapshot once
     Sentinel,
     /// Aegis firewall engine
@@ -100,6 +107,67 @@ enum AegisCmd {
     Show {
         #[arg(default_value = "desktop")]
         profile: String,
+    },
+    /// User-created rule profiles (inbound + outbound)
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCmd,
+    },
+    /// Open or close a port by choice (edits the active wall, always logged)
+    Port {
+        #[command(subcommand)]
+        action: PortCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ProfileCmd {
+    /// List bundled and user-created profiles
+    List,
+    /// Create a user profile from a base + extra rules (validated on save)
+    New {
+        name: String,
+        /// Bundled or user profile to start from (default: desktop)
+        #[arg(long)]
+        base: Option<String>,
+        /// Policy line to append, e.g. "allow in tcp 8080" (repeatable)
+        #[arg(long = "rule")]
+        rules: Vec<String>,
+    },
+    /// Print a profile's policy text
+    Show { name: String },
+    /// Delete a user profile (bundled profiles cannot be deleted)
+    Delete { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum PortCmd {
+    /// Open a port inbound (adds an allow rule; logged)
+    Open {
+        /// tcp | udp
+        proto: String,
+        port: u16,
+        /// Restrict to a source IP (e.g. 127.0.0.1 or 192.168.1.0 side)
+        #[arg(long)]
+        from: Option<String>,
+        /// Seconds before auto-undo if not confirmed (0=disable deadman)
+        #[arg(long, default_value_t = 90)]
+        deadman: u64,
+        /// Skip deadman (dangerous)
+        #[arg(long)]
+        no_deadman: bool,
+    },
+    /// Close a port inbound (removes allow rules, adds deny; logged)
+    Close {
+        /// tcp | udp
+        proto: String,
+        port: u16,
+        /// Seconds before auto-undo if not confirmed (0=disable deadman)
+        #[arg(long, default_value_t = 90)]
+        deadman: u64,
+        /// Skip deadman (dangerous)
+        #[arg(long)]
+        no_deadman: bool,
     },
 }
 
@@ -214,6 +282,9 @@ fn real_main() -> Result<()> {
     match cli.cmd.unwrap_or(Commands::Tui) {
         Commands::Status => cmd_status(),
         Commands::Ports | Commands::Sentinel => cmd_ports(),
+        Commands::Watch { interval } => {
+            watch::watch_loop(Duration::from_secs(interval.max(1)))
+        }
         Commands::Aegis { action } => cmd_aegis(action),
         Commands::Router { action } => cmd_router(action),
         Commands::Purity { action } => cmd_purity(action),
@@ -359,27 +430,9 @@ fn cmd_aegis(action: AegisCmd) -> Result<()> {
                 return elevate_and_reexec(&args);
             }
             let _ = paths::ensure_dirs()?;
-            let text = aegis::load_bundled_profile(&profile)?;
-            let res = aegis::apply_policy_text(&text, &paths::aegis_snapshot_path())
-                .context("Aegis could not raise the wall")?;
-            write_user_state(&paths::policy_path(), text.as_bytes())?;
-            write_user_state(&paths::pending_policy_path(), text.as_bytes())?;
-            // unconfirmed until confirm — boot restore must not use this yet
-            let _ = fs::remove_file(paths::confirmed_policy_path());
-            println!("✦ {}", res.message);
-            if !no_deadman && deadman > 0 {
-                println!(
-                    "✦ deadman: confirm within {deadman}s or the wall falls:\n  bulwark aegis confirm"
-                );
-                let secs = deadman;
-                let marker = paths::confirm_marker_path();
-                let _ = fs::remove_file(&marker);
-                // Ensure the human can create confirm.ok (user-owned dir/files).
-                paths::chown_invoking_user(marker.parent().unwrap_or(paths::data_dir().as_path()));
-                deadman_spawn(secs, marker)?;
-            } else {
-                confirm_policy_persist()?;
-            }
+            let text = aegis::load_profile(&profile)?;
+            let msg = apply_text_with_deadman(&text, deadman, no_deadman)?;
+            println!("✦ {msg}");
             Ok(())
         }
         AegisCmd::Confirm => {
@@ -427,6 +480,203 @@ fn cmd_aegis(action: AegisCmd) -> Result<()> {
             println!("✦ Aegis released — table '{table}' removed (will not restore on boot)");
             Ok(())
         }
+        AegisCmd::Profile { action } => cmd_profile(action),
+        AegisCmd::Port { action } => cmd_port(action),
+    }
+}
+
+/// Apply policy text + deadman bookkeeping, shared by `aegis apply` and
+/// `aegis port open/close` — one path, so state files never disagree.
+fn apply_text_with_deadman(text: &str, deadman: u64, no_deadman: bool) -> Result<String> {
+    let res = aegis::apply_policy_text(text, &paths::aegis_snapshot_path())
+        .context("Aegis could not raise the wall")?;
+    write_user_state(&paths::policy_path(), text.as_bytes())?;
+    write_user_state(&paths::pending_policy_path(), text.as_bytes())?;
+    // unconfirmed until confirm — boot restore must not use this yet
+    let _ = fs::remove_file(paths::confirmed_policy_path());
+    if !no_deadman && deadman > 0 {
+        println!(
+            "✦ deadman: confirm within {deadman}s or the wall falls:\n  bulwark aegis confirm"
+        );
+        let marker = paths::confirm_marker_path();
+        let _ = fs::remove_file(&marker);
+        // Ensure the human can create confirm.ok (user-owned dir/files).
+        paths::chown_invoking_user(marker.parent().unwrap_or(paths::data_dir().as_path()));
+        deadman_spawn(deadman, marker)?;
+    } else {
+        confirm_policy_persist()?;
+    }
+    Ok(res.message)
+}
+
+/// The policy text the wall is currently running from (pending beats active
+/// beats confirmed). Port edits always start here — never from a bundled
+/// profile, or a `port close` could erase a whole custom wall.
+fn current_policy_text() -> Result<String> {
+    for p in [
+        paths::pending_policy_path(),
+        paths::policy_path(),
+        paths::confirmed_policy_path(),
+    ] {
+        if p.is_file() {
+            return Ok(fs::read_to_string(p)?);
+        }
+    }
+    bail!("no Aegis policy to edit — raise the wall first (bulwark aegis apply desktop)")
+}
+
+fn log_port_change(event: &str, note: &str) {
+    let ev = watch::PortEvent {
+        ts: watch::now_rfc3339_ms(),
+        event: event.into(),
+        proto: None,
+        local: None,
+        state: None,
+        pid: None,
+        comm: None,
+        exe: None,
+        bytes: None,
+        packets: None,
+        why: "aegis-port".into(),
+        note: Some(note.into()),
+    };
+    if let Err(e) = watch::append_event(&paths::ports_log_path(), &ev) {
+        eprintln!("bulwark: could not write the port log: {e}");
+    }
+}
+
+fn cmd_profile(action: ProfileCmd) -> Result<()> {
+    let _ = paths::ensure_dirs()?;
+    match action {
+        ProfileCmd::List => {
+            println!("bundled: {}", aegis::BUNDLED_PROFILES.join(", "));
+            let user = aegis::list_user_profiles();
+            if user.is_empty() {
+                println!("user:     (none)");
+                println!(
+                    "  create: bulwark aegis profile new myrules --rule \"allow in tcp 8080\""
+                );
+            } else {
+                println!("user:     {}", user.join(", "));
+            }
+            Ok(())
+        }
+        ProfileCmd::New { name, base, rules } => {
+            profile_name_check(&name)?;
+            let path = paths::user_profile_path(&name);
+            if path.exists() {
+                bail!("profile '{name}' already exists — pick another name or delete it first");
+            }
+            let base_name = base.unwrap_or_else(|| "desktop".into());
+            let mut text = aegis::load_profile(&base_name)
+                .with_context(|| format!("base profile '{base_name}'"))?;
+            for r in &rules {
+                text.push_str(r.trim());
+                text.push('\n');
+            }
+            // Validate on save, never at apply time — a profile that cannot
+            // parse must not sit in the apply path (TRUST: state poisoning).
+            aegis::parse_policy(&text).context("profile text does not parse")?;
+            fs::create_dir_all(path.parent().unwrap())?;
+            write_user_state(&path, text.as_bytes())?;
+            println!("✦ profile '{name}' saved → {}", path.display());
+            println!("  apply it: bulwark aegis apply {name}   (same deadman + confirm)");
+            Ok(())
+        }
+        ProfileCmd::Show { name } => {
+            println!("{}", aegis::load_profile(&name)?);
+            Ok(())
+        }
+        ProfileCmd::Delete { name } => {
+            let p = paths::user_profile_path(&name);
+            if !p.is_file() {
+                bail!("no user profile '{name}' (bundled profiles cannot be deleted)");
+            }
+            fs::remove_file(&p)?;
+            println!("✦ user profile '{name}' removed");
+            Ok(())
+        }
+    }
+}
+
+fn profile_name_check(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        bail!("profile name: letters, digits, '-' and '_' only (got '{name}')");
+    }
+}
+
+fn cmd_port(action: PortCmd) -> Result<()> {
+    let _ = paths::ensure_dirs()?;
+    let (open, proto, port, from, deadman, no_deadman) = match action {
+        PortCmd::Open {
+            proto,
+            port,
+            from,
+            deadman,
+            no_deadman,
+        } => (true, proto, port, from, deadman, no_deadman),
+        PortCmd::Close {
+            proto,
+            port,
+            deadman,
+            no_deadman,
+        } => (false, proto, port, None, deadman, no_deadman),
+    };
+    if proto != "tcp" && proto != "udp" {
+        bail!("proto is tcp or udp, not '{proto}'");
+    }
+    let verb = if open { "open" } else { "close" };
+    // Kernel wall needs root — same elevation path as apply, password never stored.
+    if !paths::euid_root() {
+        let port_s = port.to_string();
+        let dead_s = deadman.to_string();
+        let mut args: Vec<&str> = vec![
+            "aegis", "port", verb, &proto, &port_s,
+        ];
+        if let Some(ip) = &from {
+            args.push("--from");
+            args.push(ip);
+        }
+        if deadman != 90 {
+            args.push("--deadman");
+            args.push(&dead_s);
+        }
+        if no_deadman {
+            args.push("--no-deadman");
+        }
+        return elevate_and_reexec(&args);
+    }
+    let base = current_policy_text()?;
+    let edited = if open {
+        aegis::policy::add_allow_in(&base, &proto, port, from.as_deref())
+    } else {
+        // first-match chain: a leftover allow would keep the port open while
+        // the deny below it never fires — strip allows, then deny.
+        let stripped = aegis::policy::remove_allow_in(&base, &proto, port);
+        aegis::policy::add_deny_in(&stripped, &proto, port)
+    };
+    // Validate before the kernel sees it.
+    aegis::parse_policy(&edited).context("edited policy does not parse")?;
+    let note = format!(
+        "user asked to {verb} {proto} {port}{}",
+        from.as_deref().map(|ip| format!(" from {ip}")).unwrap_or_default()
+    );
+    let result = apply_text_with_deadman(&edited, deadman, no_deadman);
+    match &result {
+        Ok(msg) => log_port_change(
+            &format!("port-{verb}"),
+            &format!("{note} — applied: {msg}"),
+        ),
+        Err(e) => log_port_change(&format!("port-{verb}"), &format!("{note} — FAILED: {e:#}")),
+    }
+    if open {
+        result.map(|m| println!("✦ port {proto} {port} open — {m}"))
+    } else {
+        result.map(|m| println!("✦ port {proto} {port} closed — {m}"))
     }
 }
 
@@ -665,13 +915,34 @@ WantedBy=timers.target
 "#;
     fs::write(unit_dir.join("bulwark-sentinel.service"), service)?;
     fs::write(unit_dir.join("bulwark-sentinel.timer"), timer)?;
+    // Watch: continuous port activity journal (user session lifetime).
+    let watch_service = format!(
+        r#"[Unit]
+Description=Bulwark Watch — continuous port activity log (windows open/close, who + when)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart={exe} watch --interval 5
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"#
+    );
+    fs::write(unit_dir.join("bulwark-watch.service"), watch_service)?;
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .status();
     let _ = Command::new("systemctl")
         .args(["--user", "enable", "--now", "bulwark-sentinel.timer"])
         .status();
+    let _ = Command::new("systemctl")
+        .args(["--user", "enable", "--now", "bulwark-watch.service"])
+        .status();
     println!("✦ user timer bulwark-sentinel.timer installed (watch only)");
+    println!("✦ user service bulwark-watch.service installed (port journal → logs/ports.jsonl, hard-capped)");
     println!("✦ next: Purity photo — bulwark purity baseline");
     println!("✦ next: Raise Aegis — sudo bulwark aegis apply desktop && bulwark aegis confirm");
     println!("✦ then:  sudo bulwark install --system   # keep wall after reboot");
@@ -756,8 +1027,12 @@ fn cmd_uninstall(purge: bool) -> Result<()> {
     let _ = Command::new("systemctl")
         .args(["--user", "disable", "--now", "bulwark-sentinel.timer"])
         .status();
+    let _ = Command::new("systemctl")
+        .args(["--user", "disable", "--now", "bulwark-watch.service"])
+        .status();
     let _ = fs::remove_file(unit_dir.join("bulwark-sentinel.timer"));
     let _ = fs::remove_file(unit_dir.join("bulwark-sentinel.service"));
+    let _ = fs::remove_file(unit_dir.join("bulwark-watch.service"));
     if paths::euid_root() {
         let _ = Command::new("systemctl")
             .args(["disable", "--now", "bulwark-aegis.service"])

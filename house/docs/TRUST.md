@@ -35,6 +35,10 @@ This document is for humans and agents. Update it when install paths, elevation,
 - **User** can mess their own state and launcher.  
 - **Root** (via sudo) can change kernel table + system unit + `/var/lib/bulwark`.  
 - **Network attacker** should not talk to Aegis control plane (no daemon listener for apply).
+- **`aegis port open/close` / user profiles** reuse the apply elevation + deadman path — no new
+  privilege surface. Port edits always start from the wall's live policy text (pending → active →
+  confirmed), never from a bundled profile, so a port tweak cannot silently rewrite a custom wall.
+  Every attempt (success or failure) is journaled to `logs/ports.jsonl` in the user's tree.
 
 ---
 

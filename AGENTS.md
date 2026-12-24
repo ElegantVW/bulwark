@@ -40,6 +40,7 @@ faeOS keeps only thin launchers; do **not** vendor this tree back into `faeos/`.
 |------|------|
 | `house/policy/*.aegis` | Bundled profiles (`desktop` = no SSH) |
 | `house/src/aegis/` + `house/src/netlink/` | Raise/release wall (kernel) |
+| `house/src/watch.rs` | Continuous port journal (`bulwark watch`) — JSONL, rotated, who/when/why/size |
 | `house/src/words.rs` | Posture / exposure / error-facing honesty |
 | `house/src/paths.rs` | XDG + SUDO_USER + chown |
 | `house/scripts/bulwark` | Thin launcher (house) |

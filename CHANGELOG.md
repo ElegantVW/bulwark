@@ -1,5 +1,39 @@
 # Bulwark changelog
 
+## v0.9.10 — ports by choice, every change journaled (2026-12-24)
+
+- **Port profiles you own.** `bulwark aegis profile list|new|show|delete`:
+  user profiles live in `aegis/profiles/*.aegis` under your data dir, start
+  from any bundled profile, and take `--rule "allow in tcp 8080"` lines.
+  They are validated with the same parser at save time and apply through the
+  same deadman + confirm path as bundled profiles (`aegis apply <name>`).
+- **Open or close ports by choice.** `bulwark aegis port open|close tcp|udp
+  <port> [--from <ip>] [--deadman N]`. Open appends an allow rule; close
+  strips *every* allow for that port (first-match chain: a leftover allow
+  would keep the port open while the deny below never fires) then appends a
+  deny. Edits start from the wall's live policy text (pending → active →
+  confirmed), are parse-validated before the kernel sees them, and go
+  through the standard elevation + deadman flow.
+- **Watch — the continuous port journal.** `bulwark watch --interval 5`
+  diffs the listener table and logs JSONL to `logs/ports.jsonl`: RFC3339
+  timestamps to the millisecond, protocol, local address, pid, process name
+  and exe path, why the line exists (`sentinel-diff`, `aegis-port`), and —
+  when the kernel tracks connection accounting (`/proc/net/nf_conntrack`) —
+  bytes/packets per port; when it does not, the fields are absent, never
+  guessed. Ephemeral-range UDP (resolvers, QUIC) is filtered as noise; TCP
+  on the same range stays journaled (that is what a reverse shell looks
+  like). `bulwark install` now also installs the `bulwark-watch.service`
+  user service; the log is hard-capped (4 MB per file, 3 generations) — the
+  journal can never be the reason a nearly-full disk fills.
+- **TUI: menu 8 "Ports".** Pick a listening window, `o` to open, `x` to
+  close, `l` to read the journal tail. Same CLI path, same deadman.
+- Honesty note (TRUST): a journal line says what changed, who owned it,
+  when, and why we recorded it. It cannot say what the firewall *verdict*
+  was for a packet — that needs nft log rules, a later step.
+- Evidence: `cargo test` — house 35 pass, glass 2 pass. Watch verified live:
+  a spawned listener landed in the journal with full attribution; UDP
+  ephemeral churn filtered. No firewall was applied on the dev host.
+
 ## unreleased
 
 - `bulwark router weave --iface <lan> --net <cidr>` / `unweave --net <cidr>`:

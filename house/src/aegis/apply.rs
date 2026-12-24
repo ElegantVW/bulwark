@@ -324,3 +324,32 @@ pub fn load_bundled_profile(name: &str) -> Result<String> {
     };
     Ok(embedded.to_string())
 }
+
+/// The profile loader for `aegis apply`: user-created profiles (from
+/// `aegis profile new`) win over bundled ones with the same name. User text
+/// still passes parse_policy before it ever reaches the kernel — same
+/// validation, same deadman, same confirm flow (TRUST: state poisoning law).
+pub fn load_profile(name: &str) -> Result<String> {
+    let user = crate::paths::user_profile_path(name);
+    if user.is_file() {
+        return Ok(fs::read_to_string(user)?);
+    }
+    load_bundled_profile(name)
+}
+
+/// Bundled profile names, for `aegis profile list`.
+pub const BUNDLED_PROFILES: &[&str] = &["desktop", "strict", "server-ssh", "goblind"];
+
+pub fn list_user_profiles() -> Vec<String> {
+    let dir = crate::paths::data_dir().join("aegis").join("profiles");
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.path().file_stem() {
+                out.push(name.to_string_lossy().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
