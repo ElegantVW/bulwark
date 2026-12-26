@@ -2,6 +2,7 @@
 //! Zero runtime package dependencies (no ufw/nft/clamav). Kernel via netlink + /proc.
 
 mod aegis;
+mod games;
 mod netlink;
 mod paths;
 mod purity;
@@ -213,6 +214,11 @@ enum VaultCmd {
     },
     /// Show vault material + tripwire state
     Status,
+    /// Play the vault arcade locally (tetris|snake|breakout)
+    Play {
+        /// Game name (or vault set: ids|cards|medical)
+        game: String,
+    },
     /// Install the hardened user unit that keeps the doors open
     Install,
 }
@@ -374,6 +380,12 @@ fn cmd_vault(action: VaultCmd) -> Result<()> {
         VaultCmd::Status => {
             for l in vault::status_lines() {
                 println!("{l}");
+            }
+        }
+        VaultCmd::Play { game } => {
+            let msg = vault::play_local(&game)?;
+            if !msg.is_empty() {
+                println!("✦ {msg}");
             }
         }
         VaultCmd::Install => {

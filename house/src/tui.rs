@@ -762,10 +762,13 @@ fn draw_vault() -> String {
     lines.push(String::new());
     lines.push("  The doors listen on 2121 (ids) · 8022 (cards) · 1337 (medical).".into());
     lines.push("  Any knock is journaled, alarmed, and turns the mood to CARE.".into());
+    lines.push("  Each key hides behind an arcade game — win it to see the key:".into());
+    lines.push("    tetris → ids · snake → cards · breakout → medical".into());
     lines.push("  Keep them open:".into());
     lines.push("    i      create / renew the decoy material".into());
-    lines.push("    (shell) bulwark vault serve        — doors now".into());
-    lines.push("    (shell) bulwark vault install      — keep them open always".into());
+    lines.push("    (shell) bulwark vault play tetris   — play locally".into());
+    lines.push("    (shell) bulwark vault serve         — doors now".into());
+    lines.push("    (shell) bulwark vault install       — keep them open always".into());
     lines.push(String::new());
     lines.push("  esc    back home".into());
     page(

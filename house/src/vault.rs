@@ -10,6 +10,7 @@
 //! manifest; the daemon holds no secrets worth stealing; the alarm is
 //! honest even when no sound player exists (logged, not silent-faked).
 
+use crate::games::{self, Outcome};
 use crate::paths;
 use anyhow::Result;
 use anyhow::bail;
@@ -354,7 +355,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 // ── alarm ─────────────────────────────────────────────────────────────
 
-fn tripwire(port: u16, set: &str, peer: &str, bytes: usize) {
+fn tripwire(port: u16, set: &str, peer: &str, bytes: usize, why: &str, note: String) {
     let ts = crate::watch::now_rfc3339_ms();
     // 1) journal (same ledger every other event lands in)
     let ev = crate::watch::PortEvent {
@@ -368,11 +369,8 @@ fn tripwire(port: u16, set: &str, peer: &str, bytes: usize) {
         exe: None,
         bytes: Some(bytes as u64),
         packets: None,
-        why: "vault-canary".into(),
-        note: Some(format!(
-            "decoy door knocked from {peer} — {}",
-            if bytes > 0 { "sent data" } else { "probe only" }
-        )),
+        why: why.into(),
+        note: Some(note.clone()),
     };
     let _ = crate::watch::append_event(&paths::ports_log_path(), &ev);
     // 2) alert state + human log
@@ -385,7 +383,7 @@ fn tripwire(port: u16, set: &str, peer: &str, bytes: usize) {
     a.last_bytes = bytes;
     let _ = fs::create_dir_all(vault_dir());
     let _ = fs::write(alert_path(), serde_json::to_string_pretty(&a).unwrap_or_default());
-    let line = format!("{ts} touch port {port} ({set}) from {peer} ({bytes}B)\n");
+    let line = format!("{ts} touch port {port} ({set}) from {peer} ({bytes}B) [{why}] {note}\n");
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -418,18 +416,29 @@ fn play_beep() {
     let _ = fs::write(vault_dir().join("sound.txt"), "no sound player found (aplay/paplay/pw-play) — alarm is visual + journaled only\n");
 }
 
-/// A short alarm WAV (two descending tones, 16-bit PCM mono 8kHz).
+/// The alarm WAV: a rising three-tone siren, played twice, near full
+/// amplitude — a tripwire nobody can hear is not a tripwire.
+/// 16-bit PCM mono 8kHz, ~2.4s, std-only synthesis.
 pub fn write_beep(path: &Path) -> Result<()> {
     let rate = 8000u32;
-    let dur = 0.6f32;
-    let n = (rate as f32 * dur) as usize;
-    let mut samples = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = i as f32 / rate as f32;
-        let f = if t < 0.3 { 880.0 } else { 587.0 };
-        let env = (1.0 - t / dur).clamp(0.0, 1.0);
-        let v = (t * f * 2.0 * std::f32::consts::PI).sin() * env * 0.6;
-        samples.push((v * 32767.0) as i16);
+    let tones: [(f32, f32); 3] = [(659.0, 0.28), (880.0, 0.28), (1175.0, 0.36)];
+    let gap = 0.08f32;
+    let mut samples: Vec<i16> = Vec::new();
+    for _round in 0..2 {
+        for (f, dur) in tones {
+            let n = (rate as f32 * dur) as usize;
+            for i in 0..n {
+                let t = i as f32 / rate as f32;
+                // 12ms attack/release envelope so it never clicks
+                let env = (t / 0.012).min(1.0).min((dur - t) / 0.012).clamp(0.0, 1.0);
+                let v = (t * f * 2.0 * std::f32::consts::PI).sin() * env * 0.95;
+                samples.push((v * 32767.0) as i16);
+            }
+            let g = (rate as f32 * gap) as usize;
+            samples.extend(std::iter::repeat(0i16).take(g));
+        }
+        // a breath between the two siren rounds
+        samples.extend(std::iter::repeat(0i16).take((rate as f32 * 0.25) as usize));
     }
     let data_len = (samples.len() * 2) as u32;
     let mut wav: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);
@@ -509,10 +518,139 @@ fn handle_conn(mut stream: std::net::TcpStream, port: u16, set: &str, _decoy: bo
     let _ = stream.flush();
     let mut buf = [0u8; 1024];
     let got = stream.read(&mut buf).unwrap_or(0);
-    tripwire(port, set, &peer, got);
-    // hold the door a moment, then close — no material ever leaves
-    let _ = stream.write_all(b"access denied\r\n");
+    tripwire(
+        port,
+        set,
+        &peer,
+        got,
+        "vault-canary",
+        format!(
+            "decoy door knocked from {peer} — {}",
+            if got > 0 { "sent data" } else { "probe only" }
+        ),
+    );
+    // the offer: the key is behind the arcade game
+    let game = games::game_for_set(set);
+    let offer = format!(
+        "\r\nThe keep answers only the worthy.\r\nWin {game} and the key is yours.\r\n(p) play the game · anything else: walk away\r\n"
+    );
+    let _ = stream.write_all(offer.as_bytes());
     let _ = stream.flush();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut buf = [0u8; 64];
+    let choice = stream.read(&mut buf).unwrap_or(0);
+    if choice == 0 || !buf[..choice].iter().any(|b| *b == b'p' || *b == b'P') {
+        let _ = stream.write_all(b"access denied\r\n");
+        let _ = stream.flush();
+        return;
+    }
+    journal_game(port, set, &peer, game, "accepted — game starts");
+    let mut g = games::make_game(game, games::seed_from_os());
+    let outcome = games::play_stream(g.as_mut(), &mut stream);
+    journal_game(
+        port,
+        set,
+        &peer,
+        game,
+        &format!("game over: {outcome:?}"),
+    );
+    match outcome {
+        Outcome::Won => {
+            // they played and won — hand over the DECOY and ring everything
+            let body = key_for_set(set)
+                .map(|k| k.replace('\n', "\r\n"))
+                .unwrap_or_else(|| "(no material — vault not initialised)\r\n".into());
+            let payload = format!(
+                "\r\n## DECOY — you won the arcade. This key opens NOTHING.\r\n## Your play was logged. The vault reports touch.\r\n\r\n{body}\r\n"
+            );
+            let _ = stream.write_all(payload.as_bytes());
+            let _ = stream.flush();
+            tripwire(
+                port,
+                set,
+                &peer,
+                payload.len(),
+                "vault-key-handed",
+                format!("canary key handed to {peer} after winning {game} — decoy, reports touch"),
+            );
+        }
+        Outcome::Lost => {
+            let _ = stream.write_all("\r\nyou lost — the vault stays shut\r\n".as_bytes());
+        }
+        _ => {
+            let _ = stream.write_all(b"\r\nthe vault stays shut\r\n");
+        }
+    }
+    let _ = stream.flush();
+}
+
+fn journal_game(port: u16, set: &str, peer: &str, game: &str, note: &str) {
+    let ev = crate::watch::PortEvent {
+        ts: crate::watch::now_rfc3339_ms(),
+        event: "honeypot-game".into(),
+        proto: Some("tcp".into()),
+        local: Some(format!("port {port} ({set})")),
+        state: None,
+        pid: None,
+        comm: None,
+        exe: None,
+        bytes: None,
+        packets: None,
+        why: "vault-arcade".into(),
+        note: Some(format!("{game} vs {peer}: {note}")),
+    };
+    let _ = crate::watch::append_event(&paths::ports_log_path(), &ev);
+}
+
+/// The decoy private key for a set, read from disk at handover time.
+fn key_for_set(set: &str) -> Option<String> {
+    fs::read_to_string(vault_dir().join(set).join(format!("{set}_vault_rsa"))).ok()
+}
+
+/// Local arcade: the owner plays the same games in the terminal. Winning
+/// shows the decoy key (and rings the tripwire — handling a key is
+/// handling a key, even for the owner).
+pub fn play_local(game: &str) -> Result<String> {
+    let set = games::set_for_game(game)
+        .ok_or_else(|| anyhow::anyhow!("unknown game — try: tetris, snake, breakout"))?;
+    let game = games::game_for_set(set);
+    load_manifest()
+        .ok_or_else(|| anyhow::anyhow!("no vault material — run: bulwark vault init"))?;
+    let mut term = crate::tui::Term::new()?;
+    let mut g = games::make_game(game, games::seed_from_os());
+    let outcome = {
+        let mut draw = |s: &str| {
+            let _ = term.draw(s);
+        };
+        games::play_term(g.as_mut(), &mut draw)
+    };
+    term.restore()?;
+    let port = match set {
+        "cards" => 8022,
+        "medical" => 1337,
+        _ => 2121,
+    };
+    let who = format!("{} (local)", whoami());
+    match outcome {
+        Outcome::Won => {
+            tripwire(
+                port,
+                set,
+                &who,
+                0,
+                "vault-key-handed",
+                format!("local player won {game} — decoy key displayed to its own owner"),
+            );
+            let key = key_for_set(set).unwrap_or_default();
+            println!("\n✦ you won {} — here is the vault key for {set}:", game);
+            println!("{}", key.trim_end());
+            println!("\n  (DECOY — this key opens nothing; your play was journaled.)");
+            Ok(format!("arcade: won {game} — decoy key shown, tripwire rung"))
+        }
+        Outcome::Lost => Ok(format!("arcade: lost {game} — the vault stays shut; try again")),
+        Outcome::Quit => Ok("arcade: walked away".into()),
+        Outcome::Timeout => Ok("arcade: ran out of time".into()),
+    }
 }
 
 // ── user unit (hardened) ─────────────────────────────────────────────
@@ -571,6 +709,15 @@ pub fn status_lines() -> Vec<String> {
             a.count, a.last_ts, a.last_port, a.last_set, a.last_peer, a.last_bytes
         ));
     }
+    out.push(format!(
+        "arcade: {} — win one to see its vault key (try: bulwark vault play tetris)",
+        games::game_names()
+            .iter()
+            .enumerate()
+            .map(|(i, g)| format!("{g}→{}", SETS[i]))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    ));
     out
 }
 
@@ -638,6 +785,8 @@ mod tests {
         assert_eq!(&data[8..12], b"WAVE");
         let declared = u32::from_le_bytes([data[40], data[41], data[42], data[43]]) as usize;
         assert_eq!(data.len(), 44 + declared);
+        // the alarm must be long enough to actually hear (>= 2s at 8kHz mono)
+        assert!(declared >= 32_000, "alarm length {} bytes", declared);
         let _ = fs::remove_dir_all(&dir);
     }
 

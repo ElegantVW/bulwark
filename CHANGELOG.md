@@ -1,5 +1,37 @@
 # Bulwark changelog
 
+## v0.9.14 — the vault arcade (2026-12-26)
+
+- **Honeypot games.** The decoy keys now hide behind three first-party,
+  std-only games (no dependencies, no assets): **tetris** guards the fake
+  IDs (door 2121), **snake** the fake cards (8022), **breakout** the fake
+  medical records (1337). A peer on a decoy door who answers `p` to the
+  offer plays the real game over the socket (ANSI frames, single-byte
+  input) — every minute spent playing is a minute not spent attacking.
+  Winning hands over the RSA-lookalike DECOY key and rings everything:
+  `vault-key-handed` tripwire, ALERT.json, alerts.log, alarm.
+- **`bulwark vault play <tetris|snake|breakout>`** — the owner walks the
+  same road locally. Winning shows the decoy key and rings the tripwire
+  (handling a key is handling a key, even for the owner).
+- **Louder alarm.** The WAV is now a rising three-tone siren (659/880/
+  1175 Hz, near-full amplitude, played twice, ~2.4s) with click-free
+  envelopes — a tripwire nobody can hear is not a tripwire. Regenerate
+  with `bulwark vault init --force`.
+- **Audit.** Hard caps everywhere: fixed-size boards (no peer-controlled
+  allocation), reads bounded (1024B knock / 64B per game poll), knock
+  5s / choice 30s / game wall-clock 300s / socket writes 10s; game input
+  is single bytes, never a command language. ADVERSARIAL cards T9
+  (garbage-flood must not panic, loop, or grow memory) and T10 (session
+  caps) added. T9 executed live: 60s of random bytes across connections
+  left RSS flat (6292→6296KB).
+- **Evidence.** house 61 + glass 2 tests pass (9 new: LCG determinism,
+  tetris line-clear win path + wall solidity, snake eat/grow/win +
+  wall death + reverse refusal, breakout paddle bounce + brick clears +
+  ball loss, session quit paths, finite small frames). Live end-to-end:
+  a scripted bot won snake on door 8022 (~18s of play, 94 frames),
+  received the decoy key, and the journal, ALERT.json, alerts.log and
+  alarm all fired.
+
 ## v0.9.13 — the ward acts, the vault answers (2026-12-26)
 
 - **Ward remediation.** Ward findings now carry the owning pid (and comm).

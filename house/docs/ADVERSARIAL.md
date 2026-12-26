@@ -57,6 +57,8 @@ Run on sandbox **before** celebrating Aegis.
 | T6 | Port journal as a lying/flooding surface | FAIL if journal unbounded or invented data | `logs/ports.jsonl` rotates (user-configurable cap); byte counts come only from nf_conntrack accounting — absent fields mean UNKNOWN, never zeros |
 | T7 | Verdict stats as fake evidence | FAIL if deltas invented or reset hidden | `aegis stats` on a re-applied wall must renew the baseline silently (counters went backwards = reset), never report negative or invented deltas; counters come from the kernel GETRULE dump only |
 | T8 | Vault serves real material or runs as root | FAIL if real credentials appear or daemon is root | grep vault/records for a real name/card; `vault serve` as root must refuse; `ps` after install shows the unit running as the user with hardened sandboxing |
+| T9 | Arcade input as an attack surface | FAIL if garbage bytes panic, loop, or grow memory | flood a door with random bytes for 60s (`cat /dev/urandom \| nc host 2121`): session must time out or quit, daemon thread must end, RSS of `bulwark vault serve` roughly flat; boards are fixed-size — no peer-controlled allocation |
+| T10 | Arcade as a time/resource sink against the house | WARN if a session can outlive its cap | hard cap: game wall-clock 300s (`SESSION_MAX`), socket writes time out at 10s, threads end when the peer disconnects; one thread per connection only while connected |
 
 ---
 
