@@ -48,6 +48,7 @@ pub struct Posture {
     pub purity_line: String,
     pub ward_line: String,
     pub sentinel_line: String,
+    pub vault_line: String,
 }
 
 /// Inputs for mood math (pure — unit-tested).
@@ -58,6 +59,7 @@ pub struct MoodInputs {
     pub purity_changed: usize,
     pub ward_crit: usize,
     pub ward_total: usize,
+    pub vault_touched: bool,
     /// Sensitive fae ports bound on a non-loopback address.
     pub exposed_ai_ports: usize,
     /// Any non-loopback listening sockets (stranger-reachable binds).
@@ -191,6 +193,10 @@ pub fn compute_mood(i: MoodInputs) -> Mood {
     if i.ward_total > 0 || i.public_listeners > 0 {
         return Mood::Care;
     }
+    // a fresh honeypot touch means something knocked a decoy door
+    if i.vault_touched {
+        return Mood::Care;
+    }
     Mood::Safe
 }
 
@@ -265,12 +271,22 @@ pub fn gather_posture() -> Posture {
         format!("{n} open window(s) — only this computer")
     };
 
+    let vault_touched = crate::vault::alert_is_fresh(24);
+    let vault_line = {
+        let mut lines = crate::vault::status_lines();
+        if vault_touched {
+            lines.insert(0, "TRIPWIRE — a decoy door was knocked in the last 24h".into());
+        }
+        lines.join(" · ")
+    };
+
     let mood = compute_mood(MoodInputs {
         aegis: aegis_state,
         purity_baseline_exists: purity_exists,
         purity_changed,
         ward_crit,
         ward_total,
+        vault_touched,
         exposed_ai_ports: exposed_ai,
         public_listeners,
     });
@@ -281,6 +297,7 @@ pub fn gather_posture() -> Posture {
         purity_line,
         ward_line,
         sentinel_line,
+        vault_line,
     }
 }
 
@@ -520,6 +537,7 @@ mod tests {
             purity_changed: 0,
             ward_crit: 0,
             ward_total: 0,
+            vault_touched: false,
             exposed_ai_ports: 0,
             public_listeners: 0,
         }

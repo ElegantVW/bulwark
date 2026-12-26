@@ -1,0 +1,653 @@
+//! Vault — decoy doors and canary tripwires (Bulwark's honeypots).
+//!
+//! Three fake treasuries — ids, cards, medical — each guarded by an
+//! RSA-lookalike key that is used nowhere and grants nothing. The decoy
+//! daemon listens on inviting ports as the *invoking user*, never root,
+//! and makes zero outbound connections. Any connection that knocks is a
+//! tripwire: journaled, alarmed (visual + sound), counted.
+//!
+//! Honesty laws: the material is fake and marked as decoy in the
+//! manifest; the daemon holds no secrets worth stealing; the alarm is
+//! honest even when no sound player exists (logged, not silent-faked).
+
+use crate::paths;
+use anyhow::Result;
+use anyhow::bail;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+pub const SETS: [&str; 3] = ["ids", "cards", "medical"];
+
+pub fn vault_dir() -> PathBuf {
+    paths::data_dir().join("vault")
+}
+
+pub fn manifest_path() -> PathBuf {
+    vault_dir().join("manifest.json")
+}
+
+pub fn alert_path() -> PathBuf {
+    vault_dir().join("ALERT.json")
+}
+
+pub fn alerts_log_path() -> PathBuf {
+    vault_dir().join("alerts.log")
+}
+
+pub fn beep_path() -> PathBuf {
+    vault_dir().join("beep.wav")
+}
+
+// ── randomness / encoding (std only) ─────────────────────────────────
+
+fn urandom(n: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Base64 (standard alphabet, padded). Small, no dependencies.
+pub fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Luhn check digit — decoy card numbers must survive a paste into any
+/// "validate" form to be believable bait.
+pub fn luhn_check_digit(digits_without_check: &str) -> u32 {
+    let mut sum = 0;
+    let mut dbl = true; // rightmost payload digit doubles (check slot is 0)
+    for c in digits_without_check.chars().rev() {
+        let mut d = c.to_digit(10).unwrap_or(0);
+        if dbl {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        dbl = !dbl;
+    }
+    (10 - (sum % 10)) % 10
+}
+
+/// An RSA-lookalike PEM blob. Not a key — random bytes in the costume
+/// of one. The manifest marks every file as decoy.
+pub fn fake_pem(kind: &str, bytes: usize) -> Result<String> {
+    let raw = urandom(bytes)?;
+    let body = b64(&raw);
+    let mut out = format!("-----BEGIN {kind}-----\n");
+    for chunk in body.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {kind}-----\n"));
+    Ok(out)
+}
+
+// ── decoy content ─────────────────────────────────────────────────────
+
+const FIRST: [&str; 8] = ["Ael", "Bram", "Cael", "Dor", "Eli", "Fen", "Gale", "Hollis"];
+const LAST: [&str; 8] = ["Underbough", "Thatcher", "Wick", "Fernsby", "Marsh", "Quill", "Harrow", "Bloom"];
+
+fn pick<T: Copy>(list: &[T; 8], rnd: &[u8], i: usize) -> T {
+    list[rnd[i % rnd.len()] as usize % list.len()]
+}
+
+fn fake_id(n: usize) -> String {
+    let rnd = urandom(16 * n).unwrap_or_else(|_| vec![7u8; 16 * n]);
+    let mut out = String::from("## DECOY — vault canary material. Grants nothing. Reports touch.\n\n");
+    for i in 0..n {
+        let first = pick(&FIRST, &rnd, i * 2);
+        let last = pick(&LAST, &rnd, i * 2 + 1);
+        let number: String = urandom(4)
+            .unwrap_or_else(|_| vec![1, 2, 3, 4])
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        out.push_str(&format!(
+            "holder:  {first} {last}\nid-no:   GX-{number}-{year}\nissued:  registry of the outer court\nexpires: {year2}-02-29\nnotes:   bearer keys sealed separately\n\n",
+            year = 2020 + (rnd[i] % 5) as u32,
+            year2 = 2030 + (rnd[i + 3] % 9) as u32,
+        ));
+    }
+    out
+}
+
+fn fake_cards(n: usize) -> String {
+    let rnd = urandom(16 * n).unwrap_or_else(|_| vec![3u8; 16 * n]);
+    let mut out = String::from("## DECOY — vault canary material. Grants nothing. Reports touch.\n\n");
+    for i in 0..n {
+        let bin = match rnd[i] % 3 {
+            0 => "4",    // visa-shaped
+            1 => "51",   // mastercard-shaped
+            _ => "37",   // amex-shaped
+        };
+        let mut digits = String::from(bin);
+        let want = 15 - digits.len();
+        for j in 0..want {
+            digits.push((b'0' + rnd[(i * 4 + j) % rnd.len()] % 10) as char);
+        }
+        let check = luhn_check_digit(&digits);
+        digits.push((b'0' + check as u8) as char);
+        out.push_str(&format!(
+            "card:    {}**** **** **** {}\nholder:  {} {}\nexp:     {}/{}\ncvv:     ***\n\n",
+            &digits[..1.min(digits.len())],
+            &digits[digits.len().saturating_sub(4)..],
+            pick(&FIRST, &rnd, i * 2 + 5),
+            pick(&LAST, &rnd, i * 2 + 6),
+            1 + (rnd[i + 1] % 12) as u32,
+            28 + (rnd[i + 2] % 6) as u32,
+        ));
+    }
+    out
+}
+
+fn fake_medical(n: usize) -> String {
+    let rnd = urandom(16 * n).unwrap_or_else(|_| vec![5u8; 16 * n]);
+    let mut out = String::from("## DECOY — vault canary material. Grants nothing. Reports touch.\n\n");
+    for i in 0..n {
+        out.push_str(&format!(
+            "patient: {} {}\nmrn:     MRN-{:08x}\ndob:     19{:02}-{:02}-{:02}\nrecord:  annual review — no real findings\nward:    decoy wing, bed {}\n\n",
+            pick(&FIRST, &rnd, i * 3),
+            pick(&LAST, &rnd, i * 3 + 1),
+            u32::from(rnd[i * 2]) << 8 | u32::from(rnd[i * 2 + 1]),
+            50 + (rnd[i] % 49) as u32,
+            1 + (rnd[i + 1] % 12) as u32,
+            1 + (rnd[i + 2] % 28) as u32,
+            (rnd[i + 3] % 40) as u32,
+        ));
+    }
+    out
+}
+
+// ── manifest / state ─────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultFile {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub generated_ts: String,
+    pub decoy: bool,
+    pub sets: std::collections::BTreeMap<String, Vec<VaultFile>>,
+}
+
+fn sha256_file(p: &Path) -> Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    let data = fs::read(p)?;
+    let mut h = Sha256::new();
+    h.update(&data);
+    Ok((hex::encode(h.finalize()), data.len() as u64))
+}
+
+pub fn init(force: bool) -> Result<String> {
+    if manifest_path().exists() && !force {
+        return Ok("vault already has canary material — use --force to regenerate".into());
+    }
+    let dir = vault_dir();
+    fs::create_dir_all(&dir)?;
+    let mut manifest = Manifest {
+        generated_ts: crate::watch::now_rfc3339_ms(),
+        decoy: true,
+        sets: Default::default(),
+    };
+    for set in SETS {
+        let sdir = dir.join(set);
+        fs::create_dir_all(&sdir)?;
+        let mut files = Vec::new();
+        // the prize: an RSA-lookalike private key
+        let key = sdir.join(format!("{set}_vault_rsa"));
+        fs::write(&key, fake_pem("RSA PRIVATE KEY", 1190)?)?;
+        let pubk = sdir.join(format!("{set}_vault_rsa.pub"));
+        fs::write(&pubk, fake_pem("RSA PUBLIC KEY", 162)?)?;
+        let records = sdir.join("records.txt");
+        let text = match set {
+            "ids" => fake_id(3),
+            "cards" => fake_cards(4),
+            _ => fake_medical(3),
+        };
+        fs::write(&records, text)?;
+        for f in [key, pubk, records] {
+            let (sha, len) = sha256_file(&f)?;
+            files.push(VaultFile {
+                path: f.display().to_string(),
+                sha256: sha,
+                bytes: len,
+            });
+        }
+        manifest.sets.insert(set.into(), files);
+    }
+    write_beep(&beep_path())?;
+    fs::write(
+        &manifest_path(),
+        serde_json::to_string_pretty(&manifest)?.as_bytes(),
+    )?;
+    Ok(format!(
+        "canary material written to {} — decoys only, used nowhere",
+        dir.display()
+    ))
+}
+
+pub fn load_manifest() -> Option<Manifest> {
+    fs::read_to_string(manifest_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AlertState {
+    pub count: u64,
+    pub last_ts: String,
+    pub last_port: u16,
+    pub last_set: String,
+    pub last_peer: String,
+    pub last_bytes: usize,
+}
+
+pub fn load_alert() -> AlertState {
+    fs::read_to_string(alert_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// True when the last tripwire is younger than `hours`.
+pub fn alert_is_fresh(hours: u64) -> bool {
+    let a = load_alert();
+    if a.count == 0 {
+        return false;
+    }
+    // compare RFC3339 timestamps lexicographically — same format, same zone
+    match parse_ts_minus_hours(&a.last_ts, hours) {
+        Some(cutoff) => a.last_ts.as_str() >= cutoff.as_str(),
+        None => false,
+    }
+}
+
+fn parse_ts_minus_hours(ts: &str, hours: u64) -> Option<String> {
+    // RFC3339 ms from watch::now_rfc3339_ms — "YYYY-MM-DDTHH:MM:SS.mmmZ"
+    let t = parse_unix_ms(ts)?;
+    Some(format_unix_ms(t.saturating_sub(hours as u128 * 3600 * 1000)))
+}
+
+/// Our own RFC3339-millis format → unix milliseconds (UTC only).
+fn parse_unix_ms(ts: &str) -> Option<u128> {
+    let date = ts.get(0..10)?;
+    let time = ts.get(11..19)?;
+    let mut it = date.split('-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let mo: i64 = it.next()?.parse().ok()?;
+    let d: i64 = it.next()?.parse().ok()?;
+    let mut it2 = time.split(':');
+    let hh: i64 = it2.next()?.parse().ok()?;
+    let mm: i64 = it2.next()?.parse().ok()?;
+    let ss: i64 = it2.next().unwrap_or("0").parse().ok()?;
+    let millis: u128 = ts.get(20..23)?.parse().ok()?;
+    let secs = days_from_civil(y, mo, d) * 86400 + hh * 3600 + mm * 60 + ss;
+    Some((secs.max(0) as u128) * 1000 + millis)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn format_unix_ms(ms: u128) -> String {
+    // minimal RFC3339 for our own comparisons (UTC)
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ── alarm ─────────────────────────────────────────────────────────────
+
+fn tripwire(port: u16, set: &str, peer: &str, bytes: usize) {
+    let ts = crate::watch::now_rfc3339_ms();
+    // 1) journal (same ledger every other event lands in)
+    let ev = crate::watch::PortEvent {
+        ts: ts.clone(),
+        event: "honeypot-touch".into(),
+        proto: Some("tcp".into()),
+        local: Some(format!("port {port} ({set})")),
+        state: None,
+        pid: None,
+        comm: None,
+        exe: None,
+        bytes: Some(bytes as u64),
+        packets: None,
+        why: "vault-canary".into(),
+        note: Some(format!(
+            "decoy door knocked from {peer} — {}",
+            if bytes > 0 { "sent data" } else { "probe only" }
+        )),
+    };
+    let _ = crate::watch::append_event(&paths::ports_log_path(), &ev);
+    // 2) alert state + human log
+    let mut a = load_alert();
+    a.count += 1;
+    a.last_ts = ts.clone();
+    a.last_port = port;
+    a.last_set = set.into();
+    a.last_peer = peer.into();
+    a.last_bytes = bytes;
+    let _ = fs::create_dir_all(vault_dir());
+    let _ = fs::write(alert_path(), serde_json::to_string_pretty(&a).unwrap_or_default());
+    let line = format!("{ts} touch port {port} ({set}) from {peer} ({bytes}B)\n");
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(alerts_log_path())
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+    // 3) sound — best effort, honest when unavailable
+    play_beep();
+}
+
+fn play_beep() {
+    let wav = beep_path();
+    if !wav.is_file() {
+        return;
+    }
+    for player in [["aplay", "-q"], ["paplay", ""], ["pw-play", ""]] {
+        let mut cmd = Command::new(player[0]);
+        if !player[1].is_empty() {
+            cmd.arg(player[1]);
+        }
+        cmd.arg(&wav);
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        if cmd.spawn().is_ok() {
+            return; // first player that starts wins; child is reaped by init
+        }
+    }
+    // no player — the journal entry already says everything; say it here too
+    let _ = fs::write(vault_dir().join("sound.txt"), "no sound player found (aplay/paplay/pw-play) — alarm is visual + journaled only\n");
+}
+
+/// A short alarm WAV (two descending tones, 16-bit PCM mono 8kHz).
+pub fn write_beep(path: &Path) -> Result<()> {
+    let rate = 8000u32;
+    let dur = 0.6f32;
+    let n = (rate as f32 * dur) as usize;
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / rate as f32;
+        let f = if t < 0.3 { 880.0 } else { 587.0 };
+        let env = (1.0 - t / dur).clamp(0.0, 1.0);
+        let v = (t * f * 2.0 * std::f32::consts::PI).sin() * env * 0.6;
+        samples.push((v * 32767.0) as i16);
+    }
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(path, wav)?;
+    Ok(())
+}
+
+// ── the decoy daemon ─────────────────────────────────────────────────
+
+pub fn serve(spec: &str) -> Result<()> {
+    if unsafe { libc::geteuid() } == 0 {
+        bail!("the vault runs as YOU, never as root — decoys must not hold power");
+    }
+    load_manifest().ok_or_else(|| anyhow::anyhow!("no vault material — run: bulwark vault init"))?;
+    let ports: Vec<u16> = spec
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    if ports.is_empty() {
+        bail!("no ports to open (e.g. --ports 2121,8022,1337)");
+    }
+    let mut handles = Vec::new();
+    for (i, port) in ports.iter().enumerate() {
+        let set = SETS[i % SETS.len()].to_string();
+        let port = *port;
+        handles.push(thread::spawn(move || {
+            if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
+                for stream in listener.incoming().flatten() {
+                    handle_conn(stream, port, &set, true);
+                }
+            }
+        }));
+    }
+    println!(
+        "✦ vault doors open: {:?} as {} — Ctrl-C to close",
+        ports,
+        whoami()
+    );
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+fn whoami() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "unknown".into())
+}
+
+fn handle_conn(mut stream: std::net::TcpStream, port: u16, set: &str, _decoy: bool) {
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    // the costume: a plausible banner, zero material
+    let banner = match set {
+        "ids" => "220 vault key exchange — login required\r\n",
+        "cards" => "SSH-2.0-OpenVault_1.0\r\nPassword: ",
+        _ => "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"records\"\r\n\r\n",
+    };
+    let _ = stream.write_all(banner.as_bytes());
+    let _ = stream.flush();
+    let mut buf = [0u8; 1024];
+    let got = stream.read(&mut buf).unwrap_or(0);
+    tripwire(port, set, &peer, got);
+    // hold the door a moment, then close — no material ever leaves
+    let _ = stream.write_all(b"access denied\r\n");
+    let _ = stream.flush();
+}
+
+// ── user unit (hardened) ─────────────────────────────────────────────
+
+pub fn install_unit() -> Result<String> {
+    let exe = std::env::current_exe()?.display().to_string();
+    let data = paths::data_dir().display().to_string();
+    let unit_dir = crate::dirs_user_unit()?;
+    fs::create_dir_all(&unit_dir)?;
+    let service = format!(
+        r#"[Unit]
+Description=Bulwark Vault (decoy doors + canary tripwires — unprivileged, zero egress)
+After=default.target
+
+[Service]
+ExecStart={exe} vault serve
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={data}
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"#
+    );
+    let path = unit_dir.join("bulwark-vault.service");
+    fs::write(&path, service)?;
+    Ok(path.display().to_string())
+}
+
+pub fn status_lines() -> Vec<String> {
+    let mut out = Vec::new();
+    match load_manifest() {
+        Some(m) => {
+            let files: usize = m.sets.values().map(|v| v.len()).sum();
+            out.push(format!(
+                "material: {} decoy file(s) in {} set(s) — used nowhere",
+                files,
+                m.sets.len()
+            ));
+        }
+        None => out.push("material: none — run `bulwark vault init`".into()),
+    }
+    let a = load_alert();
+    if a.count == 0 {
+        out.push("tripwires: quiet — no decoy door has been knocked".into());
+    } else {
+        out.push(format!(
+            "tripwires: {} touch(es), last {} — port {} ({}) from {}, {}B",
+            a.count, a.last_ts, a.last_port, a.last_set, a.last_peer, a.last_bytes
+        ));
+    }
+    out
+}
+
+// ── tests ─────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b64_matches_known_vectors() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foo"), "Zm9v");
+        assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn luhn_accepts_real_card_shape() {
+        // known-valid Visa test number 4111111111111111
+        let payload = "411111111111111";
+        assert_eq!(luhn_check_digit(payload), 1);
+        let payload2 = "550000555555555";
+        // computed digit must make the whole string pass Luhn
+        let full = format!("{payload2}{}", luhn_check_digit(payload2));
+        let mut sum = 0;
+        for (i, c) in full.chars().rev().enumerate() {
+            let mut d = c.to_digit(10).unwrap();
+            if i % 2 == 1 {
+                d *= 2;
+                if d > 9 {
+                    d -= 9;
+                }
+            }
+            sum += d;
+        }
+        assert_eq!(sum % 10, 0);
+    }
+
+    #[test]
+    fn fake_pem_has_correct_costume() {
+        let pem = fake_pem("RSA PRIVATE KEY", 1190).unwrap();
+        assert!(pem.starts_with("-----BEGIN RSA PRIVATE KEY-----\n"));
+        assert!(pem.ends_with("-----END RSA PRIVATE KEY-----\n"));
+        let lines: Vec<&str> = pem.lines().collect();
+        // body lines are base64: full 64-char lines except a possibly short last one
+        let body = &lines[1..lines.len() - 1];
+        assert!(!body.is_empty());
+        assert_eq!(body[0].len(), 64, "{}", body[0]);
+        for l in body {
+            assert!((1..=64).contains(&l.len()), "{l}");
+            assert!(l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='));
+        }
+    }
+
+    #[test]
+    fn wav_has_valid_header_and_length() {
+        let dir = std::env::temp_dir().join(format!("bulwark-vault-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("beep.wav");
+        write_beep(&p).unwrap();
+        let data = fs::read(&p).unwrap();
+        assert_eq!(&data[0..4], b"RIFF");
+        assert_eq!(&data[8..12], b"WAVE");
+        let declared = u32::from_le_bytes([data[40], data[41], data[42], data[43]]) as usize;
+        assert_eq!(data.len(), 44 + declared);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alert_freshness_math_is_honest() {
+        // parse/format round trip
+        let ts = "2026-12-26T10:00:00.000Z";
+        let cutoff = parse_ts_minus_hours(ts, 1).unwrap();
+        assert_eq!(cutoff, "2026-12-26T09:00:00.000Z");
+        // a fresh timestamp is after its own cutoff
+        assert!(ts >= cutoff.as_str());
+    }
+}

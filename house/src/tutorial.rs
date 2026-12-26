@@ -52,6 +52,7 @@ const PAGES: &[&[&str]] = &[
         "  1 Purity photo · 2 Ward search · 3 windows",
         "  4 lock ON · 5 lock OFF · 7 this tour again",
         "  8 Ports — open or close a window",
+        "  9 Vault — decoy doors & tripwires",
     ],
     &[
         "Grown-up password",
@@ -89,6 +90,19 @@ const PAGES: &[&[&str]] = &[
         "                               every live connection",
         "Everything also lands in a journal file,",
         "with who, which port, when, and how much.",
+    ],
+    &[
+        "Vault — decoy doors",
+        "",
+        "Menu 9 (or: bulwark vault serve).",
+        "Fake ID, card and medical vaults sit behind",
+        "doors on ports 2121, 8022 and 1337.",
+        "The keys look real (RSA costume) but open",
+        "nothing — decoys only, used nowhere.",
+        "If any stranger knocks or takes a key:",
+        "  journal entry + ALERT.json + a beep.",
+        "Start it once: bulwark vault serve",
+        "Keep it after reboot: bulwark vault install",
     ],
     &[
         "Your first quest",

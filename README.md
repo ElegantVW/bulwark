@@ -103,7 +103,10 @@ Missing wall ⇒ **never** SAFE.
 ```
 bulwark                  # TUI
 bulwark status|ports|ward
+bulwark wardkill <pid>   # stop a process the ward found (y/confirm in TUI)
 bulwark aegis show|status|apply <profile>|confirm|undo
+bulwark aegis stats [--live]|port open|close|who
+bulwark vault init|serve|status|install
 bulwark router status|sync|check|weave|unweave
 bulwark purity baseline|check
 bulwark install|uninstall [--purge]

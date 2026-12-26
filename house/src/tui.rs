@@ -34,6 +34,7 @@ const HOME_MENU: &[&str] = &[
     "6  Keep watching (install helper)",
     "7  Tour — short tutorial",
     "8  Ports — open or close a window (may need password)",
+    "9  Vault — decoy doors & tripwires",
     "?  Help",
 ];
 
@@ -43,6 +44,7 @@ enum Screen {
     Help,
     Purity,
     Ward,
+    Vault,
     Sentinel,
     Ports,
     AegisOnConfirm,
@@ -73,6 +75,8 @@ pub fn run() -> Result<()> {
     // detail list selection (ward/sentinel scroll)
     let mut list_sel: usize = 0;
     let mut list_scroll: usize = 0;
+    // ward remediation: (pid, kind) awaiting y/n confirmation
+    let mut confirm_kill: Option<(u32, String)> = None;
 
     loop {
         let frame = match screen {
@@ -90,7 +94,8 @@ pub fn run() -> Result<()> {
                 )
             }
             Screen::Purity => draw_purity(&mut cache, sel, &flash),
-            Screen::Ward => draw_ward(&mut cache, list_sel, list_scroll, &flash),
+            Screen::Ward => draw_ward(&mut cache, list_sel, list_scroll, &flash, &confirm_kill),
+            Screen::Vault => draw_vault(),
             Screen::Sentinel => draw_sentinel(&mut cache, list_sel, list_scroll),
             Screen::Ports => draw_ports(&mut cache, list_sel, list_scroll, &flash),
             Screen::AegisOnConfirm => page(
@@ -177,7 +182,7 @@ pub fn run() -> Result<()> {
                         }
                     }
                 }
-                Key::Char(c @ '1'..='8') => {
+                Key::Char(c @ '1'..='9') => {
                     let i = (c as u8 - b'1') as usize;
                     sel = i;
                     activate_home(i, &mut screen, &mut flash, &mut msg_lines, &mut term)?;
@@ -246,16 +251,18 @@ pub fn run() -> Result<()> {
                 match key {
                     Key::Char('q') | Key::Ctrl('c') => break,
                     Key::Esc | Key::Char('b') | Key::Left => {
-                        screen = Screen::Home;
-                        sel = 0;
+                        if confirm_kill.take().is_none() {
+                            screen = Screen::Home;
+                            sel = 0;
+                        }
                     }
-                    Key::Up | Key::Char('k') => {
+                    Key::Up | Key::Char('k') if confirm_kill.is_none() => {
                         list_sel = list_sel.saturating_sub(1);
                         if list_sel < list_scroll {
                             list_scroll = list_sel;
                         }
                     }
-                    Key::Down | Key::Char('j') => {
+                    Key::Down | Key::Char('j') if confirm_kill.is_none() => {
                         if list_sel + 1 < n {
                             list_sel += 1;
                         }
@@ -264,13 +271,48 @@ pub fn run() -> Result<()> {
                             list_scroll = list_sel + 1 - vis;
                         }
                     }
-                    Key::Char('1') | Key::Char('w') | Key::Enter => {
+                    Key::Char('1') | Key::Char('w') | Key::Enter if confirm_kill.is_none() => {
                         flash = "Ward searched again.".into();
                         list_sel = 0;
                         list_scroll = 0;
+                        confirm_kill = None;
                         cache.invalidate_ward();
                     }
-                    _ => {}
+                    Key::Char('K') if confirm_kill.is_none() => {
+                        match cache.ward().get(list_sel).and_then(|f| f.pid.clone()) {
+                            Some(pid) => {
+                                confirm_kill = Some((pid, "stop".into()));
+                            }
+                            None => {
+                                flash =
+                                    "This finding has no live process — nothing to stop.".into();
+                            }
+                        }
+                    }
+                    Key::Char('y') => {
+                        if let Some((pid, _)) = confirm_kill.take() {
+                            let euid = unsafe { libc::geteuid() };
+                            if ward::proc_uid(pid) == Some(euid) {
+                                match ward::kill_process(pid) {
+                                    Ok(report) => {
+                                        flash = format!("Stopped. {report}");
+                                        cache.invalidate_ward();
+                                        list_sel = 0;
+                                        list_scroll = 0;
+                                    }
+                                    Err(e) => flash = format!("Could not stop pid {pid}: {e}"),
+                                }
+                            } else {
+                                flash = format!(
+                                    "pid {pid} belongs to another user — run: sudo bulwark wardkill {pid}"
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        // any other key cancels a pending confirmation
+                        confirm_kill = None;
+                    }
                 }
             }
             Screen::Sentinel => {
@@ -446,6 +488,18 @@ pub fn run() -> Result<()> {
                 }
                 _ => {}
             },
+            Screen::Vault => match key {
+                Key::Char('q') | Key::Ctrl('c') => break,
+                Key::Esc | Key::Char('b') | Key::Left => {
+                    screen = Screen::Home;
+                    sel = 0;
+                }
+                Key::Char('i') => match crate::vault::init(false) {
+                    Ok(msg) => flash = msg,
+                    Err(e) => flash = format!("vault init failed: {e}"),
+                },
+                _ => {}
+            },
             Screen::AegisDeadman => match key {
                 Key::Char('q') | Key::Ctrl('c') => break,
                 Key::Esc | Key::Char('b') | Key::Left => {
@@ -512,7 +566,8 @@ fn activate_home(
             *flash = "Tour finished — try 1 for a Purity photo.".into();
         }
         7 => *screen = Screen::Ports,
-        8 => *screen = Screen::Help,
+        8 => *screen = Screen::Vault,
+        9 => *screen = Screen::Help,
         _ => {}
     }
     Ok(())
@@ -544,6 +599,11 @@ fn draw_home(p: &Posture, sel: usize, flash: &str) -> String {
     lines.push(format!("  Purity    {DIM}photo{RESET}    {}", p.purity_line));
     lines.push(format!("  Ward      {DIM}search{RESET}   {}", p.ward_line));
     lines.push(format!("  Sentinel  {DIM}windows{RESET}  {}", p.sentinel_line));
+    if p.vault_line.contains("TRIPWIRE") {
+        lines.push(format!("{WARN}  Vault     {DIM}decoys{RESET}   {}{RESET}", p.vault_line));
+    } else {
+        lines.push(format!("  Vault     {DIM}decoys{RESET}   {}", p.vault_line));
+    }
     if !flash.is_empty() {
         lines.push(format!("{OK}  {flash}{RESET}"));
     }
@@ -556,7 +616,7 @@ fn draw_home(p: &Posture, sel: usize, flash: &str) -> String {
         "Bulwark ✦ home",
         words::plain_name("Bulwark"),
         &lines,
-        "↑↓ move · enter choose · 1-7 jump · ? help · q leave",
+        "↑↓ move · enter choose · 1-9 jump · ? help · q leave",
     )
 }
 
@@ -633,13 +693,22 @@ fn draw_purity(cache: &mut ScanCache, sel: usize, flash: &str) -> String {
     )
 }
 
-fn draw_ward(cache: &mut ScanCache, list_sel: usize, scroll: usize, flash: &str) -> String {
+fn draw_ward(
+    cache: &mut ScanCache,
+    list_sel: usize,
+    scroll: usize,
+    flash: &str,
+    confirm_kill: &Option<(u32, String)>,
+) -> String {
     let findings = cache.ward();
     let mut lines = vec!["Ward — search for sneaky stuff".into(), "".into()];
     if findings.is_empty() {
         lines.push(format!("{OK}All clear! Nothing sneaky found.{RESET}"));
     } else {
-        lines.push(format!("Found {} thing(s):  (↑↓ scroll)", findings.len()));
+        lines.push(format!(
+            "Found {} thing(s):  (↑↓ scroll · K = stop the process)",
+            findings.len()
+        ));
         let vis = 10usize;
         let end = (scroll + vis).min(findings.len());
         for (i, f) in findings.iter().enumerate().skip(scroll).take(end - scroll) {
@@ -652,7 +721,17 @@ fn draw_ward(cache: &mut ScanCache, list_sel: usize, scroll: usize, flash: &str)
         }
     }
     lines.push(String::new());
-    lines.push("  enter  search again".into());
+    if let Some((pid, _)) = confirm_kill {
+        lines.push(format!(
+            "{WARN}Stop pid {pid}? y = yes (SIGTERM → SIGKILL) · n = no{RESET}"
+        ));
+        lines.push(
+            "  (a deleted exe is often benign — a package updated while it ran)".to_string(),
+        );
+    } else {
+        lines.push("  enter  search again".into());
+        lines.push("  K      stop the selected process (with confirm)".into());
+    }
     lines.push("  esc    back home".into());
     if !flash.is_empty() {
         lines.push(String::new());
@@ -662,7 +741,38 @@ fn draw_ward(cache: &mut ScanCache, list_sel: usize, scroll: usize, flash: &str)
         "Bulwark ✦ Ward",
         words::plain_name("Ward"),
         &lines,
-        "↑↓ scroll · enter search · esc back",
+        "↑↓ scroll · enter search · K stop · esc back",
+    )
+}
+
+fn draw_vault() -> String {
+    let mut lines = vec![
+        "Vault — decoy doors & tripwires".into(),
+        "Fake treasuries (ids · cards · medical) guarded by RSA-lookalike".into(),
+        "keys that are used nowhere and grant nothing.".into(),
+        "".into(),
+    ];
+    for l in crate::vault::status_lines() {
+        if l.starts_with("tripwires:") && !l.contains("quiet") {
+            lines.push(format!("{WARN}  {l}{RESET}"));
+        } else {
+            lines.push(format!("  {l}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push("  The doors listen on 2121 (ids) · 8022 (cards) · 1337 (medical).".into());
+    lines.push("  Any knock is journaled, alarmed, and turns the mood to CARE.".into());
+    lines.push("  Keep them open:".into());
+    lines.push("    i      create / renew the decoy material".into());
+    lines.push("    (shell) bulwark vault serve        — doors now".into());
+    lines.push("    (shell) bulwark vault install      — keep them open always".into());
+    lines.push(String::new());
+    lines.push("  esc    back home".into());
+    page(
+        "Bulwark ✦ Vault",
+        "decoy doors & tripwires",
+        &lines,
+        "i init · esc back",
     )
 }
 

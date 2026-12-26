@@ -1,5 +1,38 @@
 # Bulwark changelog
 
+## v0.9.13 — the ward acts, the vault answers (2026-12-26)
+
+- **Ward remediation.** Ward findings now carry the owning pid (and comm).
+  In the TUI Ward screen, `K` on a finding asks to stop that process —
+  `y` confirms (kills inline when you own it), Esc cancels. On the CLI:
+  `bulwark wardkill <pid>` (elevates itself only when the target runs as
+  another user). Every kill is journaled to `logs/ports.jsonl` as
+  `process-kill / ward-remediation`. Refuses pid ≤ 1 and itself; SIGTERM
+  with a 3-second grace, then SIGKILL, and reports honestly what died.
+- **Honeypot Vault, phase 1.** `bulwark vault init` writes three decoy
+  vaults — fake IDs, fake cards (Luhn-valid), fake medical records — plus
+  RSA-lookalike canary key pairs and a `beep.wav`, all marked DECOY, under
+  `~/.local/share/faeos/bulwark/vault/`. `bulwark vault serve` opens three
+  protocol-costume doors (2121 ftp-ish ids, 8022 ssh-ish cards, 1337
+  http-ish medical) as the invoking user, never root. Any connection that
+  sends data trips the tripwire: journaled `honeypot-touch` event,
+  `ALERT.json` updated, `vault/alerts.log` line, and a beep through the
+  first available player. `bulwark vault status` and TUI menu 9 show the
+  material and touch counts; a fresh touch (24h) turns the home posture
+  to CARE and shows a TRIPWIRE line. `bulwark vault install` writes a
+  hardened user systemd unit (NoNewPrivileges, ProtectSystem=strict,
+  PrivateTmp, restricted address families) to keep the doors open.
+- **Ward screen honesty.** The kill prompt notes that a deleted exe is
+  often benign (a package updated while it ran).
+- **Docs.** README CLI block gained `wardkill`, `aegis stats/port`, and
+  `vault`; the tour gained a decoy-doors page; ADVERSARIAL card T8 added
+  (vault must never serve real material and must run unprivileged).
+- Evidence: house 52 + glass 2 tests pass (5 new vault tests: base64
+  vectors, Luhn, PEM costume shape, WAV header, alert freshness math).
+  Live smoke test: `vault init` → `vault serve` → knock on 2121 →
+  tripwire journal + ALERT.json + alerts.log all fired, then daemon
+  stopped cleanly.
+
 ## v0.9.12 — the ledger, visible (2026-12-26)
 
 - **`aegis stats --live`.** Both tables — firewall verdicts and the live

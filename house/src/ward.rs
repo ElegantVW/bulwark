@@ -9,6 +9,16 @@ pub struct Finding {
     pub severity: &'static str, // crit | high | med | low
     pub kind: String,
     pub detail: String,
+    /// Live process the finding is about, when one exists — this is what
+    /// remediation can act on. None for file-only findings.
+    pub pid: Option<u32>,
+}
+
+/// comm of a pid, for display and honest kill messages.
+fn proc_comm(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 pub fn hunt() -> Vec<Finding> {
@@ -22,6 +32,15 @@ pub fn hunt() -> Vec<Finding> {
     f
 }
 
+fn finding(severity: &'static str, kind: &str, detail: String, pid: Option<u32>) -> Finding {
+    Finding {
+        severity,
+        kind: kind.into(),
+        detail,
+        pid,
+    }
+}
+
 fn check_path_dirs(out: &mut Vec<Finding>) {
     let path = std::env::var("PATH").unwrap_or_default();
     for dir in path.split(':').filter(|s| !s.is_empty()) {
@@ -29,11 +48,12 @@ fn check_path_dirs(out: &mut Vec<Finding>) {
         if let Ok(meta) = fs::metadata(&p) {
             let mode = meta.permissions().mode();
             if mode & 0o002 != 0 {
-                out.push(Finding {
-                    severity: "crit",
-                    kind: "path-world-writable".into(),
-                    detail: format!("{dir} is world-writable (mode {mode:o})"),
-                });
+                out.push(finding(
+                    "crit",
+                    "path-world-writable",
+                    format!("{dir} is world-writable (mode {mode:o})"),
+                    None,
+                ));
             }
         }
     }
@@ -64,11 +84,13 @@ fn check_ld_preload(out: &mut Vec<Finding>) {
                     .split(':')
                     .any(|lib| lib.trim().is_empty() || !preload_is_benign(lib.trim()))
                 {
-                    out.push(Finding {
-                        severity: "high",
-                        kind: "ld-preload".into(),
-                        detail: format!("pid {s}: {val}"),
-                    });
+                    let pid = s.parse::<u32>().ok();
+                    out.push(finding(
+                        "high",
+                        "ld-preload",
+                        format!("pid {s}: {val}"),
+                        pid,
+                    ));
                 }
             }
         }
@@ -101,11 +123,12 @@ fn check_ld_so_preload(out: &mut Vec<Finding>) {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
     if !entries.is_empty() {
-        out.push(Finding {
-            severity: "crit",
-            kind: "ld-so-preload".into(),
-            detail: format!("system-wide preload: {}", entries.join(", ")),
-        });
+        out.push(finding(
+            "crit",
+            "ld-so-preload",
+            format!("system-wide preload: {}", entries.join(", ")),
+            None,
+        ));
     }
 }
 
@@ -122,11 +145,14 @@ fn check_deleted_exe(out: &mut Vec<Finding>) {
         if let Ok(exe) = fs::read_link(ent.path().join("exe")) {
             let ex = exe.to_string_lossy();
             if ex.contains("(deleted)") {
-                out.push(Finding {
-                    severity: "med",
-                    kind: "deleted-exe".into(),
-                    detail: format!("pid {s}: {ex}"),
-                });
+                let pid = s.parse::<u32>().ok();
+                let comm = pid.and_then(proc_comm).unwrap_or_else(|| "?".into());
+                out.push(finding(
+                    "med",
+                    "deleted-exe",
+                    format!("pid {s} ({comm}): {ex}"),
+                    pid,
+                ));
             }
         }
     }
@@ -154,11 +180,12 @@ fn check_tmp_exec_timers(out: &mut Vec<Finding>) {
             };
             for needle in ["/tmp/", "/var/tmp/", "/dev/shm/"] {
                 if text.contains(needle) && text.to_lowercase().contains("execstart") {
-                    out.push(Finding {
-                        severity: "high",
-                        kind: "timer-tmp-exec".into(),
-                        detail: format!("{} references {needle}", path.display()),
-                    });
+                    out.push(finding(
+                        "high",
+                        "timer-tmp-exec",
+                        format!("{} references {needle}", path.display()),
+                        None,
+                    ));
                     break;
                 }
             }
@@ -174,11 +201,12 @@ fn check_world_writable_home_bin(out: &mut Vec<Finding>) {
     if let Ok(meta) = fs::metadata(&bin) {
         let mode = meta.permissions().mode();
         if mode & 0o002 != 0 {
-            out.push(Finding {
-                severity: "crit",
-                kind: "home-bin-writable".into(),
-                detail: format!("{} world-writable", bin.display()),
-            });
+            out.push(finding(
+                "crit",
+                "home-bin-writable",
+                format!("{} world-writable", bin.display()),
+                None,
+            ));
         }
     }
     if let Ok(rd) = fs::read_dir(&bin) {
@@ -186,11 +214,12 @@ fn check_world_writable_home_bin(out: &mut Vec<Finding>) {
             if let Ok(meta) = ent.metadata() {
                 let mode = meta.permissions().mode();
                 if mode & 0o4000 != 0 {
-                    out.push(Finding {
-                        severity: "high",
-                        kind: "suid-home-bin".into(),
-                        detail: format!("{} has SUID", ent.path().display()),
-                    });
+                    out.push(finding(
+                        "high",
+                        "suid-home-bin",
+                        format!("{} has SUID", ent.path().display()),
+                        None,
+                    ));
                 }
             }
         }
@@ -209,4 +238,87 @@ pub fn format_findings(f: &[Finding]) -> String {
         ));
     }
     s
+}
+
+// ── remediation — correct what the hunt finds ────────────────────────
+
+/// Kill a flagged process: SIGTERM, short grace, then SIGKILL. Refuses
+/// pid 1 and ourselves. Returns an honest report and journals the kill.
+pub fn kill_process(pid: u32) -> anyhow::Result<String> {
+    if pid <= 1 {
+        anyhow::bail!("refusing to touch pid {pid}");
+    }
+    if pid == std::process::id() {
+        anyhow::bail!("refusing to kill ourselves");
+    }
+    let comm = proc_comm(pid).unwrap_or_else(|| "?".into());
+    let exe = fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "?".into());
+
+    let term_ok = unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0;
+    if !term_ok {
+        anyhow::bail!(
+            "kill(pid {pid}, SIGTERM) failed — {} (not ours to stop?)",
+            std::io::Error::last_os_error()
+        );
+    }
+    let mut gone = false;
+    for _ in 0..30 {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let mut how = "SIGTERM".to_string();
+    if !gone {
+        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+            anyhow::bail!(
+                "survived SIGTERM and SIGKILL failed — {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        how = "SIGKILL (ignored SIGTERM)".into();
+        for _ in 0..30 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let report = if gone {
+        format!("pid {pid} ({comm}) stopped via {how}; was {exe}")
+    } else {
+        format!("pid {pid} ({comm}) signaled via {how} but still listed (unreaped)")
+    };
+    let ev = crate::watch::PortEvent {
+        ts: crate::watch::now_rfc3339_ms(),
+        event: "process-kill".into(),
+        proto: None,
+        local: None,
+        state: None,
+        pid: Some(pid),
+        comm: Some(comm),
+        exe: Some(exe),
+        bytes: None,
+        packets: None,
+        why: "ward-remediation".into(),
+        note: Some(report.clone()),
+    };
+    let _ = crate::watch::append_event(&crate::paths::ports_log_path(), &ev);
+    Ok(report)
+}
+
+/// Uid owning a pid (first Uid field of /proc/{pid}/status) — used to
+/// decide whether the kill can happen without sudo.
+pub fn proc_uid(pid: u32) -> Option<u32> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
 }

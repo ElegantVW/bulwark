@@ -10,6 +10,7 @@ mod sentinel;
 mod table;
 mod tui;
 mod tutorial;
+mod vault;
 mod ward;
 mod watch;
 mod words;
@@ -69,6 +70,13 @@ enum Commands {
     },
     /// Hostile pattern hunt
     Ward,
+    /// Kill a process Ward flagged (SIGTERM → SIGKILL; journaled)
+    WardKill { pid: u32 },
+    /// Decoy doors + canary tripwires (honeypots)
+    Vault {
+        #[command(subcommand)]
+        action: VaultCmd,
+    },
     /// Install data dirs + user timer unit
     Install {
         #[arg(long)]
@@ -187,6 +195,26 @@ enum PortCmd {
     },
     /// Show who owns each end of every live TCP connection (needs root)
     Who,
+}
+
+#[derive(Subcommand, Debug)]
+enum VaultCmd {
+    /// Create canary material (RSA-lookalike decoys; used nowhere)
+    Init {
+        /// Regenerate even if material already exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Serve the decoy doors (unprivileged; zero egress)
+    Serve {
+        /// Ports, mapped in order to sets: ids, cards, medical
+        #[arg(long, default_value = "2121,8022,1337")]
+        ports: String,
+    },
+    /// Show vault material + tripwire state
+    Status,
+    /// Install the hardened user unit that keeps the doors open
+    Install,
 }
 
 #[derive(Subcommand, Debug)]
@@ -318,11 +346,45 @@ fn real_main() -> Result<()> {
             print!("{}", ward::format_findings(&ward::hunt()));
             Ok(())
         }
+        Commands::Vault { action } => cmd_vault(action),
+        Commands::WardKill { pid } => {
+            let _ = paths::ensure_dirs()?;
+            if !paths::euid_root() && ward::proc_uid(pid) != Some(unsafe { libc::geteuid() }) {
+                let pid_s = pid.to_string();
+                return elevate_and_reexec(&["wardkill", &pid_s]);
+            }
+            let report = ward::kill_process(pid)?;
+            println!("✦ {report}");
+            Ok(())
+        }
         Commands::Install { system } => cmd_install(system),
         Commands::Uninstall { purge } => cmd_uninstall(purge),
         Commands::Tui => tui::run(),
         Commands::Tour | Commands::Tutorial => cmd_tour(),
     }
+}
+
+fn cmd_vault(action: VaultCmd) -> Result<()> {
+    let _ = paths::ensure_dirs()?;
+    match action {
+        VaultCmd::Init { force } => {
+            println!("✦ {}", vault::init(force)?);
+        }
+        VaultCmd::Serve { ports } => vault::serve(&ports)?,
+        VaultCmd::Status => {
+            for l in vault::status_lines() {
+                println!("{l}");
+            }
+        }
+        VaultCmd::Install => {
+            let p = vault::install_unit()?;
+            println!("✦ unit written → {p}");
+            println!("  systemctl --user daemon-reload");
+            println!("  systemctl --user enable --now bulwark-vault.service");
+            println!("  (doors: 2121 ids · 8022 cards · 1337 medical)");
+        }
+    }
+    Ok(())
 }
 
 fn cmd_tour() -> Result<()> {
