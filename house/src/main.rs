@@ -771,45 +771,61 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
             }
         }
         let crows_all = sentinel::conn_rows(&sentinel::scan_connections(), &listeners);
+        // Build the full frame — both tables — in every mode.
+        let term_w = table::terminal_width();
+        let mut f = String::new();
+        f.push_str(&format!("bulwark aegis stats — {now_ts}\n"));
         if live {
-            // compact fixed-height frame: only what moved + notable wires
-            let hhmmss = now_ts.get(11..19).unwrap_or(now_ts.as_str()).to_string();
-            let total_pk: u64 = agg.values().map(|c| c.packets).sum();
-            let mut f = String::new();
-            f.push_str(&format!(
-                "⟳ {hhmmss} live/{every}s — wall: {} rows · pk {total_pk} · wire: {} conn\n",
-                vrows.len(),
-                crows_all.len()
+            f.push_str(&format!("(live: every {every}s — Ctrl-C to leave)\n\n"));
+        }
+        f.push_str("firewall verdicts (kernel counters)\n");
+        if vrows.is_empty() {
+            f.push_str("(no rules found — is the wall raised? sudo bulwark aegis apply desktop)\n");
+        } else {
+            f.push_str(&table::render_table(
+                &["chain", "fam", "proto", "port", "verdict", "who", "packets", "bytes", "delta"],
+                &vrows,
+                term_w,
             ));
-            f.push_str(" traffic\n");
-            let busy: Vec<&Vec<String>> = vrows.iter().filter(|r| r[6] != "0").collect();
-            if busy.is_empty() {
-                f.push_str("  (nothing counted since start)\n");
-            } else {
-                for r in &busy {
-                    f.push_str(&format!(
-                        "  :{} {}/{} {} pk {} Δ{}\n",
-                        r[3], r[2], r[1], r[5], r[6], r[8]
-                    ));
+            f.push('\n');
+        }
+        f.push('\n');
+        f.push_str("the wire right now (tcp ESTABLISHED, from /proc)\n");
+        let mut crows = crows_all.clone();
+        if crows.len() > 20 {
+            let extra = crows.len() - 20;
+            crows.truncate(20);
+            crows.push(vec![
+                "…".into(),
+                format!("(+{extra} more connections)"),
+                String::new(),
+            ]);
+        }
+        if live {
+            // fit the viewport: trim wire rows so the whole frame fits
+            if let Some(h) = table::terminal_height() {
+                let before = f.lines().count();
+                // wire table chrome = top border + header + sep + bottom
+                let avail = h.saturating_sub(before + 4 + 1);
+                if crows.len() > avail {
+                    let extra = crows.len() - avail;
+                    crows.truncate(avail);
+                    crows.push(vec![
+                        "…".into(),
+                        format!("(+{extra} more connections)"),
+                        String::new(),
+                    ]);
                 }
             }
-            f.push_str(" wire (inbound + local pairs)\n");
-            let notable: Vec<&Vec<String>> =
-                crows_all.iter().filter(|r| !r[2].is_empty()).collect();
-            if notable.is_empty() {
-                f.push_str("  (quiet)\n");
-            } else {
-                for r in notable.iter().take(6) {
-                    f.push_str(&format!("  {} {} — {}\n", r[0], r[1], r[2]));
-                }
-                if notable.len() > 6 {
-                    f.push_str(&format!("  (+{} more)\n", notable.len() - 6));
-                }
-            }
-            f.push_str(&format!(
-                " other conn: {} · Ctrl-C to leave\n",
-                crows_all.len() - notable.len()
-            ));
+        }
+        if crows.is_empty() {
+            f.push_str("(no established connections right now)\n");
+        } else {
+            f.push_str(&table::render_table(&["who", "wire", "note"], &crows, term_w));
+            f.push('\n');
+        }
+
+        if live {
             if first_frame {
                 print!("\x1b[2J");
                 first_frame = false;
@@ -819,42 +835,12 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
             use std::io::Write as _;
             let _ = std::io::stdout().flush();
         } else {
-            println!("bulwark aegis stats — {now_ts}");
-            println!("firewall verdicts (kernel counters)");
-            let term_w = table::terminal_width();
-            if vrows.is_empty() {
-                println!("(no rules found — is the wall raised? sudo bulwark aegis apply desktop)");
-            } else {
-                print!(
-                    "{}",
-                    table::render_table(
-                        &["chain", "fam", "proto", "port", "verdict", "who", "packets", "bytes", "delta"],
-                        &vrows,
-                        term_w
-                    )
-                );
-            }
-            println!();
-            println!("the wire right now (tcp ESTABLISHED, from /proc)");
-            let mut crows = crows_all.clone();
-            if crows.len() > 20 {
-                let extra = crows.len() - 20;
-                crows.truncate(20);
-                crows.push(vec![
-                    "…".into(),
-                    format!("(+{extra} more connections)"),
-                    String::new(),
-                ]);
-            }
-            if crows.is_empty() {
-                println!("(no established connections right now)");
-            } else {
-                print!(
-                    "{}",
-                    table::render_table(&["who", "wire", "note"], &crows, term_w)
-                );
-            }
-            println!();
+            print!("{f}");
+            println!(
+                "✦ {journaled} verdict delta(s) journaled → {}",
+                paths::ports_log_path().display()
+            );
+            return Ok(());
         }
 
         // save the new snapshot (format unchanged: src_len stays the fam key)

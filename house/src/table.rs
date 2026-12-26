@@ -5,8 +5,7 @@
 
 use libc::{ioctl, winsize, TIOCGWINSZ};
 
-/// Terminal width of stdout, when stdout is a tty.
-pub fn terminal_width() -> Option<usize> {
+fn winsize_of_stdout() -> Option<winsize> {
     let mut ws = winsize {
         ws_row: 0,
         ws_col: 0,
@@ -14,11 +13,25 @@ pub fn terminal_width() -> Option<usize> {
         ws_ypixel: 0,
     };
     let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) };
-    if rc == 0 && ws.ws_col > 0 {
-        Some(ws.ws_col as usize)
+    if rc == 0 {
+        Some(ws)
     } else {
         None
     }
+}
+
+/// Terminal width of stdout, when stdout is a tty.
+pub fn terminal_width() -> Option<usize> {
+    winsize_of_stdout()
+        .filter(|ws| ws.ws_col > 0)
+        .map(|ws| ws.ws_col as usize)
+}
+
+/// Terminal height of stdout, when stdout is a tty.
+pub fn terminal_height() -> Option<usize> {
+    winsize_of_stdout()
+        .filter(|ws| ws.ws_row > 0)
+        .map(|ws| ws.ws_row as usize)
 }
 
 fn truncate(s: &str, cap: usize) -> String {
