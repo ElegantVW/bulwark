@@ -80,10 +80,29 @@ pub fn run() -> Result<()> {
     // detail list selection (ward/sentinel scroll)
     let mut list_sel: usize = 0;
     let mut list_scroll: usize = 0;
+    // Processes/Windows selection is pid-stable: the live lists mutate
+    // between scans, so a row index alone makes the highlight skip.
+    let mut sel_pid: Option<u32> = None;
     // ward remediation: (pid, kind) awaiting y/n confirmation
     let mut confirm_kill: Option<(u32, String)> = None;
 
     loop {
+        // Processes/Windows lists mutate between scans. The selection is
+        // stored as a pid so the highlight stays on the same process when
+        // rows appear or disappear; list_sel/scroll are derived from it.
+        // Home resets it so each entry starts with a fresh selection.
+        match screen {
+            Screen::Processes => {
+                let procs = cache.processes();
+                derive_selection(&procs, |p| p.pid, &mut list_sel, &mut list_scroll, &mut sel_pid);
+            }
+            Screen::Windows => {
+                let wins = cache.windows().unwrap_or_default();
+                derive_selection(&wins, |w| w.pid, &mut list_sel, &mut list_scroll, &mut sel_pid);
+            }
+            Screen::Home => sel_pid = None,
+            _ => {}
+        }
         let frame = match screen {
             Screen::Home => {
                 let posture = cache.posture();
@@ -409,7 +428,6 @@ pub fn run() -> Result<()> {
             }
             Screen::Processes => {
                 let procs = cache.processes();
-                let n = procs.len().max(1);
                 match key {
                     Key::Char('q') | Key::Ctrl('c') => break,
                     Key::Esc | Key::Char('b') | Key::Left => {
@@ -419,29 +437,22 @@ pub fn run() -> Result<()> {
                         }
                     }
                     Key::Up | Key::Char('k') if confirm_kill.is_none() => {
-                        list_sel = list_sel.saturating_sub(1);
-                        if list_sel < list_scroll {
-                            list_scroll = list_sel;
-                        }
+                        move_selection(&procs, |p| p.pid, -1, &mut sel_pid);
                     }
                     Key::Down | Key::Char('j') if confirm_kill.is_none() => {
-                        if list_sel + 1 < n {
-                            list_sel += 1;
-                        }
-                        let vis = 10usize;
-                        if list_sel >= list_scroll + vis {
-                            list_scroll = list_sel + 1 - vis;
-                        }
+                        move_selection(&procs, |p| p.pid, 1, &mut sel_pid);
                     }
                     Key::Char('K') | Key::Char('y') => {
-                        let pid = procs.get(list_sel).map(|p| p.pid);
-                        let label = procs
-                            .get(list_sel)
+                        let sel = sel_pid
+                            .filter(|pid| procs.iter().any(|p| p.pid == *pid))
+                            .or_else(|| procs.get(list_sel).map(|p| p.pid));
+                        let label = sel
+                            .and_then(|pid| procs.iter().find(|p| p.pid == pid))
                             .map(|p| p.comm.clone())
                             .unwrap_or_default();
                         let consumed = handle_kill_keys(
                             &key,
-                            pid,
+                            sel,
                             label,
                             &mut confirm_kill,
                             &mut cache,
@@ -458,7 +469,6 @@ pub fn run() -> Result<()> {
             }
             Screen::Windows => {
                 let wins = cache.windows().unwrap_or_default();
-                let n = wins.len().max(1);
                 match key {
                     Key::Char('q') | Key::Ctrl('c') => break,
                     Key::Esc | Key::Char('b') | Key::Left => {
@@ -468,29 +478,22 @@ pub fn run() -> Result<()> {
                         }
                     }
                     Key::Up | Key::Char('k') if confirm_kill.is_none() => {
-                        list_sel = list_sel.saturating_sub(1);
-                        if list_sel < list_scroll {
-                            list_scroll = list_sel;
-                        }
+                        move_selection(&wins, |w| w.pid, -1, &mut sel_pid);
                     }
                     Key::Down | Key::Char('j') if confirm_kill.is_none() => {
-                        if list_sel + 1 < n {
-                            list_sel += 1;
-                        }
-                        let vis = 10usize;
-                        if list_sel >= list_scroll + vis {
-                            list_scroll = list_sel + 1 - vis;
-                        }
+                        move_selection(&wins, |w| w.pid, 1, &mut sel_pid);
                     }
                     Key::Char('K') | Key::Char('y') => {
-                        let pid = wins.get(list_sel).map(|w| w.pid);
-                        let label = wins
-                            .get(list_sel)
+                        let sel = sel_pid
+                            .filter(|pid| wins.iter().any(|w| w.pid == *pid))
+                            .or_else(|| wins.get(list_sel).map(|w| w.pid));
+                        let label = sel
+                            .and_then(|pid| wins.iter().find(|w| w.pid == pid))
                             .map(|w| w.title.clone())
                             .unwrap_or_default();
                         let consumed = handle_kill_keys(
                             &key,
-                            pid,
+                            sel,
                             label,
                             &mut confirm_kill,
                             &mut cache,
@@ -992,6 +995,59 @@ fn run_port_change(open: bool, l: &sentinel::Listener) -> String {
             "Port {verb} did not go through — password cancelled, or no wall is raised yet."
         ),
     }
+}
+
+/// Derive the row index + scroll from the pid selection. If the selected
+/// pid vanished (process exited / window closed), fall back to a clamped
+/// index so the highlight never disappears or gets stuck out of bounds.
+fn derive_selection<T>(
+    items: &[T],
+    pid_of: impl Fn(&T) -> u32,
+    list_sel: &mut usize,
+    list_scroll: &mut usize,
+    sel_pid: &mut Option<u32>,
+) {
+    if items.is_empty() {
+        *list_sel = 0;
+        *list_scroll = 0;
+        *sel_pid = None;
+        return;
+    }
+    let idx = match *sel_pid {
+        Some(pid) => items.iter().position(|it| pid_of(it) == pid),
+        None => None,
+    };
+    let idx = idx.unwrap_or_else(|| (*list_sel).min(items.len() - 1));
+    *list_sel = idx;
+    *sel_pid = items.get(idx).map(|it| pid_of(it));
+    if *list_sel < *list_scroll {
+        *list_scroll = *list_sel;
+    }
+    let vis = 10usize;
+    if *list_sel >= *list_scroll + vis {
+        *list_scroll = *list_sel + 1 - vis;
+    }
+}
+
+/// Move the pid selection by `dir` rows inside a live list, clamped at
+/// both ends. Navigation works on the pid, so a rescan between keystrokes
+/// cannot make the highlight skip rows.
+fn move_selection<T>(
+    items: &[T],
+    pid_of: impl Fn(&T) -> u32,
+    dir: isize,
+    sel_pid: &mut Option<u32>,
+) {
+    if items.is_empty() {
+        *sel_pid = None;
+        return;
+    }
+    let cur = sel_pid.and_then(|pid| items.iter().position(|it| pid_of(it) == pid));
+    let idx = match cur {
+        Some(i) => (i as isize + dir).clamp(0, items.len() as isize - 1) as usize,
+        None => 0,
+    };
+    *sel_pid = items.get(idx).map(|it| pid_of(it));
 }
 
 /// Shared K/y kill-confirmation for the Processes and Windows screens —
@@ -1669,5 +1725,56 @@ fn parse_escape_sequence() -> Key {
         s if s.first() == Some(&b'[') && s.last() == Some(&b'C') => Key::Right,
         s if s.first() == Some(&b'[') && s.last() == Some(&b'D') => Key::Left,
         _ => Key::Esc,
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    struct Row(u32);
+
+    #[test]
+    fn derive_keeps_pid_when_list_shifts() {
+        let mut sel = Some(2u32);
+        let (mut idx, mut scroll) = (0usize, 0usize);
+        derive_selection(&[Row(1), Row(2), Row(3)], |r| r.0, &mut idx, &mut scroll, &mut sel);
+        assert_eq!(idx, 1);
+        // pid 1 disappears: every row shifts up by one
+        derive_selection(&[Row(2), Row(3)], |r| r.0, &mut idx, &mut scroll, &mut sel);
+        assert_eq!(idx, 0, "pid 2 now sits at index 0");
+        assert_eq!(sel, Some(2), "highlight stays on pid 2");
+    }
+
+    #[test]
+    fn derive_clamps_when_selected_pid_vanishes() {
+        let mut sel = Some(99u32);
+        let (mut idx, mut scroll) = (50usize, 0usize);
+        derive_selection(&[Row(1), Row(2)], |r| r.0, &mut idx, &mut scroll, &mut sel);
+        assert_eq!(idx, 1, "clamped into bounds, highlight cannot vanish");
+        assert_eq!(sel, Some(2));
+    }
+
+    #[test]
+    fn move_selection_walks_and_clamps() {
+        let items = [Row(1), Row(2), Row(3)];
+        let mut sel = Some(1u32);
+        move_selection(&items, |r| r.0, 1, &mut sel);
+        assert_eq!(sel, Some(2));
+        move_selection(&items, |r| r.0, 1, &mut sel);
+        assert_eq!(sel, Some(3));
+        move_selection(&items, |r| r.0, 1, &mut sel);
+        assert_eq!(sel, Some(3), "clamps at the last row");
+        move_selection(&items, |r| r.0, -1, &mut sel);
+        assert_eq!(sel, Some(2));
+    }
+
+    #[test]
+    fn derive_empty_list_is_safe() {
+        let empty: &[Row] = &[];
+        let mut sel = Some(1u32);
+        let (mut idx, mut scroll) = (7usize, 3usize);
+        derive_selection(empty, |r| r.0, &mut idx, &mut scroll, &mut sel);
+        assert_eq!((idx, scroll, sel), (0, 0, None));
     }
 }

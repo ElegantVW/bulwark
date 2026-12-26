@@ -1,5 +1,16 @@
 # Bulwark changelog
 
+## v0.9.18 — highlight that does not skip (2026-12-26)
+
+- **Pid-stable selection on the Processes and Windows screens.** The
+  live lists mutate between 5 s rescans (processes come and go), and the
+  old row-index selection made the highlight jump rows or vanish when
+  the list shifted or shrank. Selection is now stored as a **pid**:
+  navigation moves the pid, and the row index + scroll are derived each
+  frame. If the selected process exits, the highlight falls back to a
+  clamped in-bounds row instead of disappearing. Unit tests pin the
+  shift, vanish, clamp, walk, and empty-list cases.
+
 ## v0.9.17 — processes & windows in the TUI (2026-12-26)
 
 - **New P / W screens.** The TUI home menu gains **P**rocesses (every

@@ -1,6 +1,6 @@
 [package]
 name = "bulwark"
-version = "0.9.17"
+version = "0.9.18"
 edition = "2021"
 description = "faeOS first-party host ward — reports measurements, says UNKNOWN when it cannot verify"
 license = "MIT"
