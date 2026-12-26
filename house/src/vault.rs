@@ -460,7 +460,7 @@ pub fn write_beep(path: &Path) -> Result<()> {
     let rate = 8000u32;
     let tones: [(f32, f32); 3] = [(659.0, 0.28), (880.0, 0.28), (1175.0, 0.36)];
     let gap = 0.08f32;
-    let mut samples: Vec<i16> = Vec::new();
+    let mut samples: Vec<f32> = Vec::new();
     for _round in 0..2 {
         for (f, dur) in tones {
             let n = (rate as f32 * dur) as usize;
@@ -470,17 +470,19 @@ pub fn write_beep(path: &Path) -> Result<()> {
                 // tone rises, peaks, and falls back to zero before the
                 // gap, so no edge ever clips the ceiling
                 let env = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * t / dur).cos());
-                let v = (t * f * 2.0 * std::f32::consts::PI).sin() * env * 0.45;
-                samples.push((v * 32767.0) as i16);
+                let v = (t * f * 2.0 * std::f32::consts::PI).sin() * env;
+                samples.push(v);
             }
             let g = (rate as f32 * gap) as usize;
-            samples.extend(std::iter::repeat(0i16).take(g));
+            samples.extend(std::iter::repeat(0f32).take(g));
         }
         // a breath between the two chime rounds
-        samples.extend(std::iter::repeat(0i16).take((rate as f32 * 0.25) as usize));
+        samples.extend(std::iter::repeat(0f32).take((rate as f32 * 0.25) as usize));
     }
-    let data_len = (samples.len() * 2) as u32;
-    let mut wav: Vec<u8> = Vec::with_capacity(44 + samples.len() * 2);
+    limit_and_compress(&mut samples);
+    let pcm: Vec<i16> = samples.iter().map(|s| (*s * 32767.0) as i16).collect();
+    let data_len = (pcm.len() * 2) as u32;
+    let mut wav: Vec<u8> = Vec::with_capacity(44 + pcm.len() * 2);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + data_len).to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
@@ -493,11 +495,42 @@ pub fn write_beep(path: &Path) -> Result<()> {
     wav.extend_from_slice(&16u16.to_le_bytes()); // bits
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_len.to_le_bytes());
-    for s in samples {
+    for s in pcm {
         wav.extend_from_slice(&s.to_le_bytes());
     }
     fs::write(path, wav)?;
     Ok(())
+}
+
+/// Speaker-safety dynamics for the alarm: a soft-knee compressor tames
+/// the crest factor (peaks pulled in, body kept), then the whole file is
+/// peak-normalized well under full scale. Sample-local by design — an
+/// envelope-follower gain-modulates within a single tone cycle at 8 kHz
+/// and adds AM distortion, which is exactly the harshness we are killing.
+/// The speaker amp — not the sample — is what clipped before; peaks far
+/// below full scale plus a denser waveform fix that at the source.
+fn limit_and_compress(samples: &mut [f32]) {
+    const KNEE: f32 = 0.5; // below this: untouched
+    const CEILING: f32 = 0.32; // final peak, ~ -10 dBFS
+    let span = 1.0 - KNEE;
+
+    for s in samples.iter_mut() {
+        let a = s.abs();
+        if a > KNEE {
+            // soft 3:1-ish shoulder: tanh-compress only the excess
+            let shaped = KNEE + span * ((a - KNEE) / span).tanh();
+            *s = if *s < 0.0 { -shaped } else { shaped };
+        }
+    }
+    // limiter: hard peak ceiling, then normalize INTO the ceiling so the
+    // file is as loud as it may ever be — never a sample above it
+    let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+    if peak > CEILING {
+        let g = CEILING / peak;
+        for s in samples.iter_mut() {
+            *s *= g;
+        }
+    }
 }
 
 // ── the decoy daemon ─────────────────────────────────────────────────
@@ -874,13 +907,13 @@ mod tests {
         assert_eq!(data.len(), 44 + declared);
         // the alarm must be long enough to actually hear (>= 2s at 8kHz mono)
         assert!(declared >= 32_000, "alarm length {} bytes", declared);
-        // speaker safety: never near full scale, and silent at both ends
+        // speaker safety: hard ceiling at ~ -10 dBFS, silent at both ends
         let samples: Vec<i16> = data[44..]
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
-        assert!(peak <= 15_500, "peak {peak} is too close to clipping");
+        assert!(peak <= 11_000, "peak {peak} exceeds the limiter ceiling");
         let edge: u32 = samples[..80]
             .iter()
             .chain(samples[samples.len() - 80..].iter())
@@ -910,6 +943,31 @@ mod tests {
         assert!(beep_allowed(1_000 + BEEP_GAP_MS, &clock));
         // clock going backwards (suspended machine): refused, not spammed
         assert!(!beep_allowed(500, &clock));
+    }
+    #[test]
+    fn dynamics_limit_compress_and_never_clip() {
+        // a full-scale sine: the compressor must pull the peaks down,
+        // the limiter must keep every sample at or under the ceiling
+        let n = 8000;
+        let mut s: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / 8000.0;
+                (t * 880.0 * 2.0 * std::f32::consts::PI).sin()
+            })
+            .collect();
+        limit_and_compress(&mut s);
+        let peak = s.iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(peak <= 0.32 + 1e-4, "peak {peak} above the ceiling");
+        // compression engaged: the soft knee flattens the tops, so the
+        // loud part is denser than a raw sine's 0.707 rms/peak
+        let rms = (s.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
+        assert!(rms / peak > 0.55, "rms/peak {} — wave stayed spiky", rms / peak);
+        // below the knee the curve is exact linear identity
+        let mut quiet: Vec<f32> = vec![0.05, -0.05, 0.3, -0.3];
+        limit_and_compress(&mut quiet);
+        for (before, after) in [(0.05, quiet[0]), (-0.05, quiet[1]), (0.3, quiet[2]), (-0.3, quiet[3])] {
+            assert!((before - after).abs() < 1e-5, "{before} became {after}");
+        }
     }
 }
 

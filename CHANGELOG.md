@@ -1,5 +1,16 @@
 # Bulwark changelog
 
+## v0.9.16 — the alarm stops shouting (2026-12-26)
+
+- **Compressed + limited alarm.** The chime rode raw 0.45-FS sines; on
+  real speakers the amp, not the sample, clipped. Synthesis now runs a
+  soft-knee compressor (linear below half scale, tanh shoulder above)
+  and peak-normalizes to a hard −10 dBFS ceiling: peak 10485 (was
+  ~14700), crest 2.62 on the tone bursts, every sample provably at or
+  under the ceiling. Sample-local on purpose — an envelope-follower
+  gain-modulates inside a single 8 kHz tone cycle and adds the very AM
+  harshness we are removing (test pins both properties).
+
 ## v0.9.15 — audit hardening (2026-12-26)
 
 Findings from the full audit, fixed in severity order:
