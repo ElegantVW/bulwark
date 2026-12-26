@@ -645,7 +645,12 @@ fn cmd_aegis_stats() -> Result<()> {
         netlink::NF_DROP => "drop",
         _ => "other",
     };
-    println!("chain   proto port  verdict  packets      bytes      delta");
+    let fam_name = |src_len: u32| match src_len {
+        4 => "ip",
+        16 => "ip6",
+        _ => "?",
+    };
+    println!("chain   fam  proto port  verdict  packets      bytes      delta");
     let mut journaled = 0usize;
     for ((chain, proto, port, verdict, src_len), cur) in &agg {
         let delta = watch::counter_delta(
@@ -654,8 +659,9 @@ fn cmd_aegis_stats() -> Result<()> {
             cur.packets,
         );
         println!(
-            "{:<7} {:<5} {:<5} {:<8} {:<12} {:<10} +{delta}",
+            "{:<7} {:<4} {:<5} {:<5} {:<8} {:<12} {:<10} +{delta}",
             chain,
+            fam_name(*src_len),
             proto_name(*proto),
             port,
             verdict_name(*verdict),
@@ -667,7 +673,7 @@ fn cmd_aegis_stats() -> Result<()> {
                 ts: now_ts.clone(),
                 event: verdict_name(*verdict).into(),
                 proto: Some(proto_name(*proto).into()),
-                local: Some(format!("port {port}")),
+                local: Some(format!("{} port {port}", fam_name(*src_len))),
                 state: None,
                 pid: None,
                 comm: None,
