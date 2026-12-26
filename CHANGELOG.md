@@ -13,10 +13,12 @@
 - **`bulwark vault play <tetris|snake|breakout>`** — the owner walks the
   same road locally. Winning shows the decoy key and rings the tripwire
   (handling a key is handling a key, even for the owner).
-- **Louder alarm.** The WAV is now a rising three-tone siren (659/880/
-  1175 Hz, near-full amplitude, played twice, ~2.4s) with click-free
-  envelopes — a tripwire nobody can hear is not a tripwire. Regenerate
-  with `bulwark vault init --force`.
+- **Cleaner alarm.** The WAV is still a rising three-tone siren (659/880/
+  1175 Hz, played twice, ~2.4s), but the tones now ride a full
+  raised-cosine envelope at reduced amplitude — the old ramp clipped the
+  ceiling and sounded like a distorted guitar shred on real speakers.
+  Every tone fades in and out, no clicks. Regenerate with
+  `bulwark vault init --force`.
 - **Audit.** Hard caps everywhere: fixed-size boards (no peer-controlled
   allocation), reads bounded (1024B knock / 64B per game poll), knock
   5s / choice 30s / game wall-clock 300s / socket writes 10s; game input

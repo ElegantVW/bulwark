@@ -416,8 +416,8 @@ fn play_beep() {
     let _ = fs::write(vault_dir().join("sound.txt"), "no sound player found (aplay/paplay/pw-play) — alarm is visual + journaled only\n");
 }
 
-/// The alarm WAV: a rising three-tone siren, played twice, near full
-/// amplitude — a tripwire nobody can hear is not a tripwire.
+/// The alarm WAV: a rising three-tone chime, played twice — loud enough
+/// to hear across a room, clean enough not to buzz the speaker.
 /// 16-bit PCM mono 8kHz, ~2.4s, std-only synthesis.
 pub fn write_beep(path: &Path) -> Result<()> {
     let rate = 8000u32;
@@ -429,15 +429,17 @@ pub fn write_beep(path: &Path) -> Result<()> {
             let n = (rate as f32 * dur) as usize;
             for i in 0..n {
                 let t = i as f32 / rate as f32;
-                // 12ms attack/release envelope so it never clicks
-                let env = (t / 0.012).min(1.0).min((dur - t) / 0.012).clamp(0.0, 1.0);
-                let v = (t * f * 2.0 * std::f32::consts::PI).sin() * env * 0.95;
+                // full raised-cosine window: silence at BOTH ends — the
+                // tone rises, peaks, and falls back to zero before the
+                // gap, so no edge ever clips the ceiling
+                let env = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * t / dur).cos());
+                let v = (t * f * 2.0 * std::f32::consts::PI).sin() * env * 0.45;
                 samples.push((v * 32767.0) as i16);
             }
             let g = (rate as f32 * gap) as usize;
             samples.extend(std::iter::repeat(0i16).take(g));
         }
-        // a breath between the two siren rounds
+        // a breath between the two chime rounds
         samples.extend(std::iter::repeat(0i16).take((rate as f32 * 0.25) as usize));
     }
     let data_len = (samples.len() * 2) as u32;
@@ -787,6 +789,19 @@ mod tests {
         assert_eq!(data.len(), 44 + declared);
         // the alarm must be long enough to actually hear (>= 2s at 8kHz mono)
         assert!(declared >= 32_000, "alarm length {} bytes", declared);
+        // speaker safety: never near full scale, and silent at both ends
+        let samples: Vec<i16> = data[44..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!(peak <= 15_500, "peak {peak} is too close to clipping");
+        let edge: u32 = samples[..80]
+            .iter()
+            .chain(samples[samples.len() - 80..].iter())
+            .map(|s| s.unsigned_abs() as u32)
+            .sum();
+        assert!(edge / 160 < 900, "alarm edges are not silent (edge avg {})", edge / 160);
         let _ = fs::remove_dir_all(&dir);
     }
 
