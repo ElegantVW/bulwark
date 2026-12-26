@@ -375,6 +375,16 @@ pub fn parse_conntrack_line(line: &str) -> Option<((String, u16), u64, u64)> {
     }
 }
 
+/// Kernel counter delta between two stats snapshots. A counter that went
+/// backwards means the wall was re-applied (counters reset): the baseline
+/// renews and no fake delta is invented.
+pub fn counter_delta(prev: Option<u64>, cur: u64) -> u64 {
+    match prev {
+        Some(p) if p <= cur => cur - p,
+        _ => 0,
+    }
+}
+
 /// RFC3339 UTC with milliseconds, no external time crate:
 /// 1970-01-01 + seconds, days-from-civil inverted.
 pub fn now_rfc3339_ms() -> String {
@@ -479,6 +489,14 @@ mod tests {
         assert_eq!(ev.pid, Some(42));
         let json = ev.to_jsonl();
         assert!(json.contains(r#""why":"sentinel-diff""#));
+    }
+
+    #[test]
+    fn counter_delta_never_invents_traffic() {
+        assert_eq!(counter_delta(None, 100), 0, "no baseline -> no delta");
+        assert_eq!(counter_delta(Some(40), 100), 60);
+        assert_eq!(counter_delta(Some(100), 100), 0);
+        assert_eq!(counter_delta(Some(150), 100), 0, "regressed counter = reset, not negative");
     }
 
     #[test]

@@ -257,6 +257,8 @@ fn build_rule_msgs(
                 // dport at offset 2 for tcp/udp
                 exprs.extend(netlink::expr_payload_transport(netlink::NFT_REG_2, 2, 2));
                 exprs.extend(netlink::expr_cmp_eq_u16_be(netlink::NFT_REG_2, *port));
+                // count every packet that matched this rule (verdict evidence)
+                exprs.extend(netlink::expr_counter());
                 exprs.extend(netlink::expr_immediate_verdict(netlink::NF_ACCEPT));
                 msgs.push(netlink::msg_new_rule(seq, fam, table, "input", &exprs));
             }
@@ -271,6 +273,7 @@ fn build_rule_msgs(
             exprs.extend(netlink::expr_cmp_eq_u8(netlink::NFT_REG_1, l4));
             exprs.extend(netlink::expr_payload_transport(netlink::NFT_REG_2, 2, 2));
             exprs.extend(netlink::expr_cmp_eq_u16_be(netlink::NFT_REG_2, *port));
+            exprs.extend(netlink::expr_counter());
             exprs.extend(netlink::expr_immediate_verdict(netlink::NF_ACCEPT));
             msgs.push(netlink::msg_new_rule(seq, fam, table, "output", &exprs));
         }
@@ -284,6 +287,7 @@ fn build_rule_msgs(
             exprs.extend(netlink::expr_cmp_eq_u8(netlink::NFT_REG_1, l4));
             exprs.extend(netlink::expr_payload_transport(netlink::NFT_REG_2, 2, 2));
             exprs.extend(netlink::expr_cmp_eq_u16_be(netlink::NFT_REG_2, *port));
+            exprs.extend(netlink::expr_counter());
             exprs.extend(netlink::expr_immediate_verdict(netlink::NF_DROP));
             msgs.push(netlink::msg_new_rule(seq, fam, table, "input", &exprs));
         }

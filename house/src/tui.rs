@@ -511,8 +511,8 @@ fn activate_home(
             }
             *flash = "Tour finished — try 1 for a Purity photo.".into();
         }
-        7 => *screen = Screen::Help,
-        8 => *screen = Screen::Ports,
+        7 => *screen = Screen::Ports,
+        8 => *screen = Screen::Help,
         _ => {}
     }
     Ok(())

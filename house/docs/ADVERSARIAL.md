@@ -54,7 +54,8 @@ Run on sandbox **before** celebrating Aegis.
 | T3 | Malicious relative cwd elevate | WARN/FAIL if sudo runs unexpected path | From weird cwd, `bulwark aegis apply`; ensure elevated exe is realpath of install |
 | T4 | Oversized / garbage policy restore | FAIL if restore applies non-DSL junk from `/var/lib/bulwark` | (implement allowlist later; today document WARN) |
 | T5 | User-profile / port-edit poisoning | FAIL if junk reaches the kernel | `aegis profile new x --rule "garbage"` must refuse to save; a hand-edited `profiles/*.aegis` must fail `parse_policy` at apply, never mid-apply; `aegis port open/close` edits start from the live policy text and are parse-validated before netlink |
-| T6 | Port journal as a lying/flooding surface | FAIL if journal unbounded or invented data | `logs/ports.jsonl` rotates at 4 MB × 3 generations; byte counts come only from nf_conntrack accounting — absent fields mean UNKNOWN, never zeros |
+| T6 | Port journal as a lying/flooding surface | FAIL if journal unbounded or invented data | `logs/ports.jsonl` rotates (user-configurable cap); byte counts come only from nf_conntrack accounting — absent fields mean UNKNOWN, never zeros |
+| T7 | Verdict stats as fake evidence | FAIL if deltas invented or reset hidden | `aegis stats` on a re-applied wall must renew the baseline silently (counters went backwards = reset), never report negative or invented deltas; counters come from the kernel GETRULE dump only |
 
 ---
 

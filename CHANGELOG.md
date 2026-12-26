@@ -1,5 +1,24 @@
 # Bulwark changelog
 
+## v0.9.11 — verdict evidence + TUI menu fix (2026-12-24)
+
+- **Phase 1.5, verdict counters.** Every port rule (allow in/out, deny in) now
+  carries a kernel `counter` expression at apply time. `bulwark aegis stats`
+  (root via the normal elevation path) dumps the live counters with our own
+  netlink GETRULE code, diffs them against the previous snapshot
+  (`aegis/stats.json`), prints the per-port table, and journals the deltas to
+  `logs/ports.jsonl` (`why: aegis-verdicts`, packet counts + bytes). A counter
+  that went backwards means the wall was re-applied — the baseline renews and
+  no fake delta is invented. Existing walls must be re-applied once to gain
+  counters (`sudo bulwark aegis apply <profile>` + confirm).
+- Honesty: stats are aggregated per port/verdict, not per packet — per-packet
+  attribution still needs nft log rules (later). Deltas are what the kernel
+  counted, nothing inferred.
+- **TUI fix:** menu row "8 Ports" opened Help (index off by one after the Help
+  row moved); digits 1–8 and arrow+Enter now land on Ports.
+- Evidence: house 38 + glass 2 tests pass, including a netlink rule-dump
+  round-trip (port/verdict/counter decode) and counter-delta math.
+
 ## v0.9.10 — ports by choice, every change journaled (2026-12-24)
 
 - **Port profiles you own.** `bulwark aegis profile list|new|show|delete`:

@@ -159,6 +159,11 @@ pub fn user_profile_path(name: &str) -> PathBuf {
     data_dir().join("aegis").join("profiles").join(format!("{name}.aegis"))
 }
 
+/// Last seen verdict-counter snapshot (`aegis stats`) — deltas get journaled.
+pub fn aegis_stats_path() -> PathBuf {
+    data_dir().join("aegis").join("stats.json")
+}
+
 /// Router config (speaker LAN subnet / face, optional speaker IP).
 pub fn router_config_path() -> PathBuf {
     data_dir().join("router.json")

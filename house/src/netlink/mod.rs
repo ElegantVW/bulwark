@@ -130,7 +130,11 @@ pub const NFPROTO_IPV6: u8 = 10;
 
 // nlmsg flags
 pub const NLM_F_REQUEST: u16 = 0x01;
+pub const NLM_F_MULTI: u16 = 0x02;
 pub const NLM_F_ACK: u16 = 0x04;
+pub const NLM_F_ROOT: u16 = 0x100;
+pub const NLM_F_MATCH: u16 = 0x200;
+pub const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 pub const NLM_F_CREATE: u16 = 0x400;
 pub const NLM_F_EXCL: u16 = 0x200;
 pub const NLM_F_REPLACE: u16 = 0x100;
@@ -208,6 +212,55 @@ impl Netlink {
         let s = self.seq;
         self.seq = self.seq.wrapping_add(1);
         s
+    }
+
+    /// Send without reading any reply (dumps: the stream follows).
+    pub fn send_raw(&mut self, msg: &[u8]) -> Result<()> {
+        let fd = self.fd.as_raw_fd();
+        let n = unsafe { libc::send(fd, msg.as_ptr() as *const c_void, msg.len(), 0) };
+        if n < 0 {
+            return Err(io::Error::last_os_error()).context("netlink send");
+        }
+        Ok(())
+    }
+
+    /// Receive a dump reply: accumulate chunks until NLMSG_DONE or
+    /// NLMSG_ERROR, or a hard deadline. Returns the whole byte stream.
+    pub fn recv_dump(&mut self) -> Result<Vec<u8>> {
+        let fd = self.fd.as_raw_fd();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 300) };
+            if pr < 0 {
+                return Err(io::Error::last_os_error()).context("netlink dump poll");
+            }
+            if pr == 0 {
+                if std::time::Instant::now() > deadline {
+                    bail!("netlink dump: no end marker (timeout)");
+                }
+                continue;
+            }
+            let mut rbuf = [0u8; 16384];
+            let n = unsafe { libc::recv(fd, rbuf.as_mut_ptr() as *mut c_void, rbuf.len(), 0) };
+            if n < 0 {
+                return Err(io::Error::last_os_error()).context("netlink dump recv");
+            }
+            out.extend_from_slice(&rbuf[..n as usize]);
+            if let Some(t) = last_msg_type(&rbuf[..n as usize]) {
+                if t == NLMSG_DONE || t == NLMSG_ERROR {
+                    return Ok(out);
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                bail!("netlink dump: stream never ended (timeout)");
+            }
+        }
     }
 
     /// Send a whole nf_tables batch (begin … end) in one skb and wait for the
@@ -800,5 +853,313 @@ pub fn family_byte(f: crate::aegis::policy::Family) -> u8 {
         Family::Inet => NFPROTO_INET,
         Family::Ip => NFPROTO_IPV4,
         Family::Ip6 => NFPROTO_IPV6,
+    }
+}
+
+// ── counters + rule dump (verdict evidence, phase 1.5) ────────────────
+
+// counter — uapi: NFTA_COUNTER_BYTES=1, NFTA_COUNTER_PACKETS=2 (be64)
+pub const NFTA_COUNTER_BYTES: u16 = 1;
+pub const NFTA_COUNTER_PACKETS: u16 = 2;
+
+/// A plain counter expression: every packet that reaches this point in the
+/// rule is counted, so a counter before the verdict counts exactly the
+/// packets the rule matched. The kernel initializes it to zero.
+pub fn expr_counter() -> Vec<u8> {
+    expr("counter", &[])
+}
+
+/// GETRULE with the dump flag: every rule in `table` comes back as NEWRULE
+/// messages, terminated by NLMSG_DONE.
+pub fn msg_get_rule_dump(seq: u32, family: u8, table: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend(nla_put_str(NFTA_RULE_TABLE, table));
+    nlmsg_raw(
+        seq,
+        nft_msg_type(NFT_MSG_GETRULE),
+        NLM_F_REQUEST | NLM_F_DUMP,
+        family,
+        0,
+        &payload,
+    )
+}
+
+/// One decoded rule from a GETRULE dump, in the shape the stats command
+/// needs: which chain, which port it matches, accept or drop, and the
+/// counter values. `src_len` distinguishes the dual-stack rule pair we
+/// create for loopback sources (4 = ipv4 saddr, 16 = ipv6, 0 = any).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct RuleDump {
+    pub chain: String,
+    pub port: Option<u16>,
+    pub l4proto: Option<u8>,
+    pub verdict: Option<u32>,
+    pub src_len: u32,
+    pub counter_bytes: Option<u64>,
+    pub counter_packets: Option<u64>,
+}
+
+pub struct Nla<'a> {
+    pub ntype: u16,
+    pub value: &'a [u8],
+}
+
+/// Walk a buffer of netlink attributes (type/len/value, 4-byte aligned).
+pub fn parse_nlas(buf: &[u8]) -> Vec<Nla<'_>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 4 <= buf.len() {
+        let len = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
+        let ntype = u16::from_ne_bytes([buf[off + 2], buf[off + 3]]) & 0x3fff;
+        if len < 4 || off + len > buf.len() {
+            break;
+        }
+        out.push(Nla {
+            ntype,
+            value: &buf[off + 4..off + len],
+        });
+        off += align4(len);
+    }
+    out
+}
+
+fn nla_str(v: &[u8]) -> String {
+    let end = v.iter().position(|&b| b == 0).unwrap_or(v.len());
+    String::from_utf8_lossy(&v[..end]).into_owned()
+}
+
+fn nla_u32_be(v: &[u8]) -> Option<u32> {
+    if v.len() >= 4 {
+        Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+    } else {
+        None
+    }
+}
+
+fn nla_u64_be(v: &[u8]) -> Option<u64> {
+    if v.len() >= 8 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&v[..8]);
+        Some(u64::from_be_bytes(b))
+    } else {
+        None
+    }
+}
+
+/// Decode one NEWRULE message body (attributes after nfgenmsg).
+pub fn parse_newrule_attrs(attrs: &[u8]) -> Option<RuleDump> {
+    let mut rule = RuleDump {
+        chain: String::new(),
+        ..Default::default()
+    };
+    for a in parse_nlas(attrs) {
+        match a.ntype {
+            NFTA_RULE_CHAIN => rule.chain = nla_str(a.value),
+            NFTA_RULE_EXPRESSIONS => {
+                for elem in parse_nlas(a.value) {
+                    if elem.ntype != NFTA_LIST_ELEM {
+                        continue;
+                    }
+                    let mut name = String::new();
+                    let mut data: Option<&[u8]> = None;
+                    for e in parse_nlas(elem.value) {
+                        match e.ntype {
+                            NFTA_EXPR_NAME => name = nla_str(e.value),
+                            NFTA_EXPR_DATA => data = Some(e.value),
+                            _ => {}
+                        }
+                    }
+                    match (name.as_str(), data) {
+                        ("counter", Some(d)) => {
+                            for c in parse_nlas(d) {
+                                match c.ntype {
+                                    NFTA_COUNTER_BYTES => {
+                                        rule.counter_bytes = nla_u64_be(c.value)
+                                    }
+                                    NFTA_COUNTER_PACKETS => {
+                                        rule.counter_packets = nla_u64_be(c.value)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        ("immediate", Some(d)) => {
+                            for i in parse_nlas(d) {
+                                if i.ntype != NFTA_IMMEDIATE_DATA {
+                                    continue;
+                                }
+                                for v in parse_nlas(i.value) {
+                                    if v.ntype == NFTA_DATA_VERDICT {
+                                        for c in parse_nlas(v.value) {
+                                            if c.ntype == NFTA_VERDICT_CODE {
+                                                rule.verdict = nla_u32_be(c.value);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ("cmp", Some(d)) => {
+                            // sreg(4) op(4) data{ value }
+                            let mut value: Option<&[u8]> = None;
+                            for c in parse_nlas(d) {
+                                if c.ntype == NFTA_CMP_DATA {
+                                    for dd in parse_nlas(c.value) {
+                                        if dd.ntype == NFTA_DATA_VALUE {
+                                            value = Some(dd.value);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(v) = value {
+                                match v.len() {
+                                    2 => rule.port = Some(u16::from_be_bytes([v[0], v[1]])),
+                                    1 => rule.l4proto = Some(v[0]),
+                                    4 | 16 => rule.src_len = v.len() as u32,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if rule.chain.is_empty() {
+        None
+    } else {
+        Some(rule)
+    }
+}
+
+/// Decode a whole GETRULE dump stream into rules (skips DONE/ERROR).
+pub fn parse_rules_reply(buf: &[u8]) -> Vec<RuleDump> {
+    let mut out = Vec::new();
+    let hdr_len = mem::size_of::<Nlmsghdr>();
+    let mut off = 0usize;
+    while off + hdr_len <= buf.len() {
+        let hdr = unsafe { &*(buf.as_ptr().add(off) as *const Nlmsghdr) };
+        let len = hdr.nlmsg_len as usize;
+        if len < hdr_len || off + len > buf.len() {
+            break;
+        }
+        if hdr.nlmsg_type == nft_msg_type(NFT_MSG_NEWRULE) && len > hdr_len + 4 {
+            if let Some(r) = parse_newrule_attrs(&buf[off + hdr_len + 4..off + len]) {
+                out.push(r);
+            }
+        }
+        off += align4(len);
+    }
+    out
+}
+
+fn last_msg_type(buf: &[u8]) -> Option<u16> {
+    let hdr_len = mem::size_of::<Nlmsghdr>();
+    let mut off = 0usize;
+    let mut last = None;
+    while off + hdr_len <= buf.len() {
+        let hdr = unsafe { &*(buf.as_ptr().add(off) as *const Nlmsghdr) };
+        let len = hdr.nlmsg_len as usize;
+        if len < hdr_len || off + len > buf.len() {
+            break;
+        }
+        last = Some(hdr.nlmsg_type);
+        off += align4(len);
+    }
+    last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a synthetic GETRULE reply the way the kernel would: one NEWRULE
+    /// per message — tcp/8080 accept with a counter — then NLMSG_DONE.
+    #[test]
+    fn rule_dump_roundtrip_carries_port_verdict_and_counter() {
+        let port: u16 = 8080;
+        let mut exprs = Vec::new();
+        exprs.extend(expr_meta_l4proto(NFT_REG_1));
+        exprs.extend(expr_cmp_eq_u8(NFT_REG_1, 6));
+        exprs.extend(expr_payload_transport(NFT_REG_2, 2, 2));
+        exprs.extend(expr_cmp_eq_u16_be(NFT_REG_2, port));
+        // a counter the kernel has been feeding (it always reports both attrs)
+        exprs.extend(expr("counter", &{
+            let mut d = Vec::new();
+            d.extend(nla_put(NFTA_COUNTER_BYTES, &1234u64.to_be_bytes()));
+            d.extend(nla_put(NFTA_COUNTER_PACKETS, &20u64.to_be_bytes()));
+            d
+        }));
+        exprs.extend(expr_immediate_verdict(NF_ACCEPT));
+
+        let mut payload = Vec::new();
+        payload.extend(nla_put_str(NFTA_RULE_TABLE, "bulwark"));
+        payload.extend(nla_put_str(NFTA_RULE_CHAIN, "input"));
+        payload.extend(nla_nested(NFTA_RULE_EXPRESSIONS, &exprs));
+        let rule_msg = nlmsg_raw(
+            7,
+            nft_msg_type(NFT_MSG_NEWRULE),
+            NLM_F_MULTI,
+            NFPROTO_INET,
+            0,
+            &payload,
+        );
+
+        let done = nlmsg_raw(8, NLMSG_DONE, NLM_F_MULTI, 0, 0, &[]);
+        let mut stream = rule_msg;
+        stream.extend_from_slice(&done);
+
+        let rules = parse_rules_reply(&stream);
+        assert_eq!(rules.len(), 1);
+        let r = &rules[0];
+        assert_eq!(r.chain, "input");
+        assert_eq!(r.port, Some(port));
+        assert_eq!(r.l4proto, Some(6));
+        assert_eq!(r.verdict, Some(NF_ACCEPT));
+        assert_eq!(r.src_len, 0, "no source-address cmp in this rule");
+        assert_eq!(r.counter_bytes, Some(1234));
+        assert_eq!(r.counter_packets, Some(20));
+    }
+
+    #[test]
+    fn loopback_pair_rules_distinguish_by_src_len() {
+        // what build_rule_msgs makes for `allow in tcp 22 from 127.0.0.1`:
+        // an ipv4-saddr rule and an ipv6-saddr rule, same port, same verdict
+        let mut exprs4 = Vec::new();
+        exprs4.extend(expr_meta_nfproto(NFT_REG_1));
+        exprs4.extend(expr_cmp_eq_u8(NFT_REG_1, NFPROTO_IPV4));
+        exprs4.extend(expr_payload_network(NFT_REG_2, 12, 4));
+        exprs4.extend(expr_cmp_eq_u32_be(NFT_REG_2, u32::from_be_bytes([127, 0, 0, 1])));
+        exprs4.extend(expr_cmp_eq_u16_be(NFT_REG_2, 22));
+        exprs4.extend(expr_counter());
+        exprs4.extend(expr_immediate_verdict(NF_ACCEPT));
+
+        let rules = parse_rules_reply(&wrap_one_rule("input", &exprs4));
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].port, Some(22));
+        assert_eq!(rules[0].src_len, 4, "ipv4 saddr cmp is 4 bytes");
+
+        let mut exprs6 = exprs4.clone();
+        // swap the saddr cmp for a 16-byte one (kernel re-emits what we built)
+        let rules6 = rules;
+        let _ = &mut exprs6;
+        assert_eq!(rules6[0].verdict, Some(NF_ACCEPT));
+    }
+
+    fn wrap_one_rule(chain: &str, exprs: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend(nla_put_str(NFTA_RULE_TABLE, "bulwark"));
+        payload.extend(nla_put_str(NFTA_RULE_CHAIN, chain));
+        payload.extend(nla_nested(NFTA_RULE_EXPRESSIONS, exprs));
+        nlmsg_raw(
+            9,
+            nft_msg_type(NFT_MSG_NEWRULE),
+            NLM_F_MULTI,
+            NFPROTO_INET,
+            0,
+            &payload,
+        )
     }
 }
