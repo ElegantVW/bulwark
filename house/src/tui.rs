@@ -2,6 +2,7 @@
 //! Themed names kept; plain one-liners; digit shortcuts still work.
 
 use crate::paths;
+use crate::procs;
 use crate::purity;
 use crate::sentinel;
 use crate::tutorial;
@@ -35,6 +36,8 @@ const HOME_MENU: &[&str] = &[
     "7  Tour — short tutorial",
     "8  Ports — open or close a window (may need password)",
     "9  Vault — decoy doors & tripwires",
+    "P  Processes — every running program (K = stop)",
+    "W  Windows — opened windows (K = stop its program)",
     "?  Help",
 ];
 
@@ -47,6 +50,8 @@ enum Screen {
     Vault,
     Sentinel,
     Ports,
+    Processes,
+    Windows,
     AegisOnConfirm,
     AegisOffConfirm,
     AegisDeadman,
@@ -98,6 +103,12 @@ pub fn run() -> Result<()> {
             Screen::Vault => draw_vault(),
             Screen::Sentinel => draw_sentinel(&mut cache, list_sel, list_scroll),
             Screen::Ports => draw_ports(&mut cache, list_sel, list_scroll, &flash),
+            Screen::Processes => {
+                draw_processes(&mut cache, list_sel, list_scroll, &flash, &confirm_kill)
+            }
+            Screen::Windows => {
+                draw_windows(&mut cache, list_sel, list_scroll, &flash, &confirm_kill)
+            }
             Screen::AegisOnConfirm => page(
                 "Bulwark ✦ Aegis",
                 "front-door lock (who can knock)",
@@ -197,6 +208,18 @@ pub fn run() -> Result<()> {
                 }
                 Key::Char('?') | Key::Char('h') => {
                     screen = Screen::Help;
+                }
+                Key::Char('p') => {
+                    sel = 9;
+                    activate_home(9, &mut screen, &mut flash, &mut msg_lines, &mut term)?;
+                    list_sel = 0;
+                    list_scroll = 0;
+                }
+                Key::Char('w') => {
+                    sel = 10;
+                    activate_home(10, &mut screen, &mut flash, &mut msg_lines, &mut term)?;
+                    list_sel = 0;
+                    list_scroll = 0;
                 }
                 Key::Char('r') => flash = "Refreshed.".into(),
                 _ => {}
@@ -304,7 +327,7 @@ pub fn run() -> Result<()> {
                                 }
                             } else {
                                 flash = format!(
-                                    "pid {pid} belongs to another user — run: sudo bulwark wardkill {pid}"
+                                    "pid {pid} belongs to another user — run: sudo bulwark ward-kill {pid}"
                                 );
                             }
                         }
@@ -382,6 +405,104 @@ pub fn run() -> Result<()> {
                         screen = Screen::Message;
                     }
                     _ => {}
+                }
+            }
+            Screen::Processes => {
+                let procs = cache.processes();
+                let n = procs.len().max(1);
+                match key {
+                    Key::Char('q') | Key::Ctrl('c') => break,
+                    Key::Esc | Key::Char('b') | Key::Left => {
+                        if confirm_kill.take().is_none() {
+                            screen = Screen::Home;
+                            sel = 0;
+                        }
+                    }
+                    Key::Up | Key::Char('k') if confirm_kill.is_none() => {
+                        list_sel = list_sel.saturating_sub(1);
+                        if list_sel < list_scroll {
+                            list_scroll = list_sel;
+                        }
+                    }
+                    Key::Down | Key::Char('j') if confirm_kill.is_none() => {
+                        if list_sel + 1 < n {
+                            list_sel += 1;
+                        }
+                        let vis = 10usize;
+                        if list_sel >= list_scroll + vis {
+                            list_scroll = list_sel + 1 - vis;
+                        }
+                    }
+                    Key::Char('K') | Key::Char('y') => {
+                        let pid = procs.get(list_sel).map(|p| p.pid);
+                        let label = procs
+                            .get(list_sel)
+                            .map(|p| p.comm.clone())
+                            .unwrap_or_default();
+                        let consumed = handle_kill_keys(
+                            &key,
+                            pid,
+                            label,
+                            &mut confirm_kill,
+                            &mut cache,
+                            &mut list_sel,
+                            &mut list_scroll,
+                            &mut flash,
+                        );
+                        if !consumed {
+                            confirm_kill = None;
+                        }
+                    }
+                    _ => confirm_kill = None,
+                }
+            }
+            Screen::Windows => {
+                let wins = cache.windows().unwrap_or_default();
+                let n = wins.len().max(1);
+                match key {
+                    Key::Char('q') | Key::Ctrl('c') => break,
+                    Key::Esc | Key::Char('b') | Key::Left => {
+                        if confirm_kill.take().is_none() {
+                            screen = Screen::Home;
+                            sel = 0;
+                        }
+                    }
+                    Key::Up | Key::Char('k') if confirm_kill.is_none() => {
+                        list_sel = list_sel.saturating_sub(1);
+                        if list_sel < list_scroll {
+                            list_scroll = list_sel;
+                        }
+                    }
+                    Key::Down | Key::Char('j') if confirm_kill.is_none() => {
+                        if list_sel + 1 < n {
+                            list_sel += 1;
+                        }
+                        let vis = 10usize;
+                        if list_sel >= list_scroll + vis {
+                            list_scroll = list_sel + 1 - vis;
+                        }
+                    }
+                    Key::Char('K') | Key::Char('y') => {
+                        let pid = wins.get(list_sel).map(|w| w.pid);
+                        let label = wins
+                            .get(list_sel)
+                            .map(|w| w.title.clone())
+                            .unwrap_or_default();
+                        let consumed = handle_kill_keys(
+                            &key,
+                            pid,
+                            label,
+                            &mut confirm_kill,
+                            &mut cache,
+                            &mut list_sel,
+                            &mut list_scroll,
+                            &mut flash,
+                        );
+                        if !consumed {
+                            confirm_kill = None;
+                        }
+                    }
+                    _ => confirm_kill = None,
                 }
             }
             Screen::AegisOnConfirm => match key {
@@ -567,7 +688,9 @@ fn activate_home(
         }
         7 => *screen = Screen::Ports,
         8 => *screen = Screen::Vault,
-        9 => *screen = Screen::Help,
+        9 => *screen = Screen::Processes,
+        10 => *screen = Screen::Windows,
+        11 => *screen = Screen::Help,
         _ => {}
     }
     Ok(())
@@ -871,6 +994,160 @@ fn run_port_change(open: bool, l: &sentinel::Listener) -> String {
     }
 }
 
+/// Shared K/y kill-confirmation for the Processes and Windows screens —
+/// same own-uid check, SIGTERM→SIGKILL and journaling as the Ward screen,
+/// plus the session-chain refusal inside ward::kill_process. `label`
+/// names the row in the confirm prompt. Returns false when the key should
+/// cancel a pending confirmation instead (the Ward screen's catch-all).
+fn handle_kill_keys(
+    key: &Key,
+    pid: Option<u32>,
+    label: String,
+    confirm_kill: &mut Option<(u32, String)>,
+    cache: &mut ScanCache,
+    list_sel: &mut usize,
+    list_scroll: &mut usize,
+    flash: &mut String,
+) -> bool {
+    match key {
+        Key::Char('K') if confirm_kill.is_none() => {
+            match pid {
+                Some(pid) => *confirm_kill = Some((pid, label)),
+                None => *flash = "This row has no live process — nothing to stop.".into(),
+            }
+            true
+        }
+        Key::Char('y') => {
+            if let Some((pid, _)) = confirm_kill.take() {
+                let euid = unsafe { libc::geteuid() };
+                if ward::proc_uid(pid) == Some(euid) {
+                    match ward::kill_process(pid) {
+                        Ok(report) => {
+                            *flash = format!("Stopped. {report}");
+                            cache.invalidate_processes();
+                            cache.invalidate_windows();
+                            *list_sel = 0;
+                            *list_scroll = 0;
+                        }
+                        Err(e) => *flash = format!("Could not stop pid {pid}: {e}"),
+                    }
+                } else {
+                    *flash = format!(
+                        "pid {pid} belongs to another user — run: sudo bulwark ward-kill {pid}"
+                    );
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn draw_processes(
+    cache: &mut ScanCache,
+    list_sel: usize,
+    scroll: usize,
+    flash: &str,
+    confirm_kill: &Option<(u32, String)>,
+) -> String {
+    let procs = cache.processes();
+    let me = std::process::id();
+    let mut lines = vec!["Processes — every running program".into(), "".into()];
+    if procs.is_empty() {
+        lines.push("Could not read /proc — nothing listed.".into());
+    } else {
+        lines.push(format!(
+            "  {:<6} {:<6} {:<2} {:<5} {:<18} {}",
+            "PID", "PPID", "ST", "UID", "COMM", "EXE"
+        ));
+        let vis = 10usize;
+        let end = (scroll + vis).min(procs.len());
+        for (i, p) in procs.iter().enumerate().skip(scroll).take(end - scroll) {
+            let tag = if p.pid == me { "  ← bulwark" } else { "" };
+            let uid = p.uid.map(|u| u.to_string()).unwrap_or_else(|| "-".into());
+            let line = format!(
+                "  {:<6} {:<6} {:<2} {:<5} {:<18} {}{tag}",
+                p.pid, p.ppid, p.state, uid, p.comm, p.exe
+            );
+            if i == list_sel {
+                lines.push(format!("{REV}{line}{SGR0}"));
+            } else {
+                lines.push(line);
+            }
+        }
+    }
+    lines.push(String::new());
+    if let Some((pid, label)) = confirm_kill {
+        lines.push(format!(
+            "{WARN}Stop pid {pid} ({label})? y = yes (SIGTERM → SIGKILL) · n = no{RESET}"
+        ));
+    } else {
+        lines.push("  K      stop the selected process (with confirm)".into());
+    }
+    lines.push("  esc    back home".into());
+    if !flash.is_empty() {
+        lines.push(String::new());
+        lines.push(flash.to_string());
+    }
+    page(
+        "Bulwark ✦ Processes",
+        "every running program",
+        &lines,
+        "↑↓ select · K stop · esc back",
+    )
+}
+
+fn draw_windows(
+    cache: &mut ScanCache,
+    list_sel: usize,
+    scroll: usize,
+    flash: &str,
+    confirm_kill: &Option<(u32, String)>,
+) -> String {
+    let wins = cache.windows();
+    let mut lines = vec!["Windows — opened X windows".into(), "".into()];
+    match &wins {
+        Err(e) => {
+            lines.push(format!("{WARN}{e}{RESET}"));
+            lines.push("Install wmctrl to list windows — Processes view still works.".into());
+        }
+        Ok(list) if list.is_empty() => {
+            lines.push("No opened windows right now.".into());
+        }
+        Ok(list) => {
+            let vis = 10usize;
+            let end = (scroll + vis).min(list.len());
+            for (i, w) in list.iter().enumerate().skip(scroll).take(end - scroll) {
+                let line = format!("  {:<12} pid {:<7} {:<18} {}", w.id, w.pid, w.class, w.title);
+                if i == list_sel {
+                    lines.push(format!("{REV}{line}{SGR0}"));
+                } else {
+                    lines.push(line);
+                }
+            }
+        }
+    }
+    lines.push(String::new());
+    if let Some((pid, label)) = confirm_kill {
+        lines.push(format!(
+            "{WARN}Stop pid {pid} ({label})? y = yes — the window's program closes{RESET}"
+        ));
+    } else {
+        lines.push("  K      stop the window's program (with confirm)".into());
+    }
+    lines.push("  esc    back home".into());
+    if !flash.is_empty() {
+        lines.push(String::new());
+        lines.push(flash.to_string());
+    }
+    page(
+        "Bulwark ✦ Windows",
+        "opened windows",
+        &lines,
+        "↑↓ select · K stop · esc back",
+    )
+}
+
 /// TTL cache for the expensive full-system scans. Every screen redraw used
 /// to re-run the ward hunt (/proc environ walk), a full purity re-hash, and
 /// a /proc fd walk — per keystroke. Now: at most once per REFRESH.
@@ -880,6 +1157,11 @@ struct ScanCache {
     ward: Option<(std::time::Instant, Vec<ward::Finding>)>,
     sentinel: Option<(std::time::Instant, Vec<String>)>,
     listeners: Option<(std::time::Instant, Vec<sentinel::Listener>)>,
+    processes: Option<(std::time::Instant, Vec<procs::ProcInfo>)>,
+    windows: Option<(
+        std::time::Instant,
+        std::result::Result<Vec<procs::WinInfo>, String>,
+    )>,
     purity: Option<(
         std::time::Instant,
         Option<std::time::SystemTime>,
@@ -896,6 +1178,8 @@ impl ScanCache {
             ward: None,
             sentinel: None,
             listeners: None,
+            processes: None,
+            windows: None,
             purity: None,
         }
     }
@@ -949,6 +1233,44 @@ impl ScanCache {
 
     fn invalidate_listeners(&mut self) {
         self.listeners = None;
+    }
+
+    fn processes(&mut self) -> Vec<procs::ProcInfo> {
+        let fresh = self
+            .processes
+            .as_ref()
+            .map(|(t, _)| self.fresh(t))
+            .unwrap_or(false);
+        if fresh {
+            self.processes.as_ref().unwrap().1.clone()
+        } else {
+            let p = procs::scan_processes();
+            self.processes = Some((std::time::Instant::now(), p.clone()));
+            p
+        }
+    }
+
+    fn invalidate_processes(&mut self) {
+        self.processes = None;
+    }
+
+    fn windows(&mut self) -> std::result::Result<Vec<procs::WinInfo>, String> {
+        let fresh = self
+            .windows
+            .as_ref()
+            .map(|(t, _)| self.fresh(t))
+            .unwrap_or(false);
+        if fresh {
+            self.windows.as_ref().unwrap().1.clone()
+        } else {
+            let w = procs::scan_windows();
+            self.windows = Some((std::time::Instant::now(), w.clone()));
+            w
+        }
+    }
+
+    fn invalidate_windows(&mut self) {
+        self.windows = None;
     }
 
     fn invalidate_purity(&mut self) {

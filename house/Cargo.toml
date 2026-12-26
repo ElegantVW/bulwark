@@ -1,8 +1,8 @@
 [package]
 name = "bulwark"
-version = "0.9.16"
+version = "0.9.17"
 edition = "2021"
-description = "faeOS first-party host protection — zero runtime package deps"
+description = "faeOS first-party host ward — reports measurements, says UNKNOWN when it cannot verify"
 license = "MIT"
 publish = false
 

@@ -242,14 +242,45 @@ pub fn format_findings(f: &[Finding]) -> String {
 
 // ── remediation — correct what the hunt finds ────────────────────────
 
+/// True when pid is ourselves or an ancestor of ourselves — our own
+/// session chain (shell → terminal → window manager). Stopping one of
+/// those would kill bulwark or take the whole desktop session down,
+/// so remediation always refuses them. Public so the CLI can refuse
+/// before any sudo elevation prompt.
+pub fn is_own_chain(pid: u32) -> bool {
+    let mut cur = std::process::id();
+    for _ in 0..64 {
+        if cur == pid {
+            return true;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            return false;
+        };
+        let Some((_, ppid)) = crate::procs::parse_stat_fields(&stat) else {
+            return false;
+        };
+        if ppid == 0 || ppid == cur {
+            return false;
+        }
+        cur = ppid;
+    }
+    false
+}
+
 /// Kill a flagged process: SIGTERM, short grace, then SIGKILL. Refuses
-/// pid 1 and ourselves. Returns an honest report and journals the kill.
+/// pid 1, ourselves, and our own session chain. Returns an honest report
+/// and journals the kill.
 pub fn kill_process(pid: u32) -> anyhow::Result<String> {
     if pid <= 1 {
         anyhow::bail!("refusing to touch pid {pid}");
     }
     if pid == std::process::id() {
         anyhow::bail!("refusing to kill ourselves");
+    }
+    if is_own_chain(pid) {
+        anyhow::bail!(
+            "refusing to kill pid {pid} — it is in bulwark's own session chain (shell → terminal → window manager)"
+        );
     }
     let comm = proc_comm(pid).unwrap_or_else(|| "?".into());
     let exe = fs::read_link(format!("/proc/{pid}/exe"))
@@ -321,4 +352,38 @@ pub fn proc_uid(pid: u32) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_chain_includes_self_and_init() {
+        assert!(is_own_chain(std::process::id()));
+        assert!(is_own_chain(1), "pid 1 is an ancestor of every process");
+    }
+
+    #[test]
+    fn kill_refuses_self_pid1_and_own_chain() {
+        assert!(kill_process(std::process::id()).is_err());
+        assert!(kill_process(1).is_err());
+        // The test harness's parent (the shell running cargo test) is an
+        // ancestor too — killing it would kill the test run.
+        let stat = fs::read_to_string(format!("/proc/{}/stat", std::process::id())).unwrap();
+        let (_, ppid) = crate::procs::parse_stat_fields(&stat).unwrap();
+        assert!(kill_process(ppid).is_err(), "parent pid {ppid} must be refused");
+    }
+
+    #[test]
+    fn own_chain_excludes_a_fresh_child() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(!is_own_chain(pid), "a child is not an ancestor");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }

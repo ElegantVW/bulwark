@@ -1,5 +1,30 @@
 # Bulwark changelog
 
+## v0.9.17 — processes & windows in the TUI (2026-12-26)
+
+- **New P / W screens.** The TUI home menu gains **P**rocesses (every
+  userspace process from /proc: pid, ppid, state, uid, comm, exe — kernel
+  threads skipped) and **W**indows (opened X windows with owning pid and
+  class, via `wmctrl -l -p -x`). Arrow-select, **K** asks for
+  confirmation, **y** stops the process with the same SIGTERM→SIGKILL +
+  journal path as Ward remediation. New one-shot CLI: `bulwark processes`,
+  `bulwark windows`.
+- **Kill safety hardened.** `ward::kill_process` now also refuses
+  bulwark's own session chain (shell → terminal → window manager), so
+  remediation cannot take down the desktop session; the CLI refuses
+  pid 1 / self / own-chain *before* any sudo elevation prompt.
+- **Bug fix:** the ward-kill subcommand is clap's `ward-kill`
+  (kebab-case) — the old `wardkill` spelling in messages and in the
+  sudo re-exec path was simply unrecognized. Messages and re-exec now
+  use `ward-kill`.
+- Evidence: 71 unit tests pass (new parser + chain-guard tests,
+  including a spawned-child check); live-verified `bulwark processes`,
+  `bulwark windows`, a real SIGTERM kill of a disposable `sleep`
+  (journaled), and immediate refusals for pid 1 and the session chain;
+  TUI screens and the K/y confirm prompt smoke-tested through a pty.
+  Windows listing needs `wmctrl` (present on faeOS); without it the
+  screen reports that honestly.
+
 ## v0.9.16 — the alarm stops shouting (2026-12-26)
 
 - **Compressed + limited alarm.** The chime rode raw 0.45-FS sines; on

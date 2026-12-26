@@ -103,7 +103,9 @@ Missing wall ⇒ **never** SAFE.
 ```
 bulwark                  # TUI
 bulwark status|ports|ward
-bulwark wardkill <pid>   # stop a process the ward found (y/confirm in TUI)
+bulwark processes        # every running process (/proc only)
+bulwark windows          # opened X windows + owning pids (needs wmctrl)
+bulwark ward-kill <pid>  # stop a process (SIGTERM→SIGKILL, journaled)
 bulwark aegis show|status|apply <profile>|confirm|undo
 bulwark aegis stats [--live]|port open|close|who
 bulwark vault init|serve|status|install
@@ -113,6 +115,15 @@ bulwark purity baseline|check
 bulwark install|uninstall [--purge]
 bulwark tour
 ```
+
+The TUI has **P**rocesses and **W**indows screens: arrow-select a row,
+**K** asks for confirmation, **y** stops the process (SIGTERM, short
+grace, then SIGKILL — the kill is journaled with who/why). Kills refuse
+pid 1, bulwark itself, and bulwark's own session chain (shell → terminal
+→ window manager), so the desktop session cannot be taken down by
+remediation. Other users' processes need `sudo bulwark ward-kill <pid>`.
+The Windows screen needs `wmctrl`; without it it says so instead of
+claiming there are no windows.
 
 ## Verify checklist (second machine / after reboot)
 

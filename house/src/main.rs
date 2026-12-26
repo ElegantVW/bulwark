@@ -5,6 +5,7 @@ mod aegis;
 mod games;
 mod netlink;
 mod paths;
+mod procs;
 mod purity;
 mod router;
 mod sentinel;
@@ -54,6 +55,10 @@ enum Commands {
     },
     /// Sentinel snapshot once
     Sentinel,
+    /// Every running process (/proc only)
+    Processes,
+    /// Opened X windows + owning pids (wmctrl)
+    Windows,
     /// Aegis firewall engine
     Aegis {
         #[command(subcommand)]
@@ -336,6 +341,26 @@ fn real_main() -> Result<()> {
     match cli.cmd.unwrap_or(Commands::Tui) {
         Commands::Status => cmd_status(),
         Commands::Ports | Commands::Sentinel => cmd_ports(),
+        Commands::Processes => {
+            for p in procs::scan_processes() {
+                let uid = p.uid.map(|u| u.to_string()).unwrap_or_else(|| "-".into());
+                println!(
+                    "{:>6} {:>6} {} {:>5} {:<20} {}",
+                    p.pid, p.ppid, p.state, uid, p.comm, p.exe
+                );
+            }
+            Ok(())
+        }
+        Commands::Windows => {
+            let wins = procs::scan_windows().map_err(|e| anyhow::anyhow!(e))?;
+            for w in wins {
+                println!(
+                    "{}  desktop {}  pid {}  {}  {}",
+                    w.id, w.desktop, w.pid, w.class, w.title
+                );
+            }
+            Ok(())
+        }
         Commands::Watch {
             interval,
             max_mb,
@@ -363,9 +388,17 @@ fn real_main() -> Result<()> {
         Commands::Vault { action } => cmd_vault(action),
         Commands::WardKill { pid } => {
             let _ = paths::ensure_dirs()?;
+            // Refuse before any elevation: pid 1, ourselves, and our own
+            // session chain are never okay to stop, sudo or no sudo.
+            if pid <= 1 {
+                bail!("refusing to touch pid {pid}");
+            }
+            if pid == std::process::id() || ward::is_own_chain(pid) {
+                bail!("refusing to kill pid {pid} — it is in bulwark's own session chain (shell → terminal → window manager)");
+            }
             if !paths::euid_root() && ward::proc_uid(pid) != Some(unsafe { libc::geteuid() }) {
                 let pid_s = pid.to_string();
-                return elevate_and_reexec(&["wardkill", &pid_s]);
+                return elevate_and_reexec(&["ward-kill", &pid_s]);
             }
             let report = ward::kill_process(pid)?;
             println!("✦ {report}");
