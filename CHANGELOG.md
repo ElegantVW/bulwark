@@ -1,5 +1,30 @@
 # Bulwark changelog
 
+## v0.9.12 — the ledger, visible (2026-12-26)
+
+- **`aegis stats --live`.** Both tables — firewall verdicts and the live
+  wire — redraw in place every `--every` seconds (default 2). The frame is
+  width- and height-aware: columns shrink widest-first (cells truncate with
+  `…` at a 3-char floor) and the wire table shows as many rows as the window
+  fits, then `(+N more connections)`. Rendered via a new hand-rolled
+  box-drawing `table` module (no new dependencies). One-shot `stats` keeps
+  the full tables.
+- **`aegis port who`.** Who owns each end of every live TCP connection, read
+  from /proc (no ss/netstat). Loopback pairs collapse to one line from the
+  client end (`zen(9123) → 127.0.0.1:8080 — served by llama-server(4431)`).
+  Inbound is judged by OUR end of the wire — a fix from live testing where
+  outbound dials to :443 were mislabeled because something local also
+  listens on 443.
+- **Fam column** in the stats table (ip/ip6 from the rule's saddr length);
+  journaled events now say `ip port 8080` vs `ip6 port 8080`.
+- **Tutorial** grew three pages: Ports by choice (menu 8, profiles, open/
+  close), The ledger (stats / --live / port who / the journal file), and the
+  home-screen page now lists menu 8. Scroll's Bulwark lesson updated to
+  match.
+- Evidence: house 47 + glass 2 tests pass (5 table tests incl. a 9-column
+  narrow-terminal case; sentinel connection-pairing tests incl. the zen
+  outbound-to-443 regression).
+
 ## v0.9.11 — verdict evidence + TUI menu fix (2026-12-24)
 
 - **Phase 1.5, verdict counters.** Every port rule (allow in/out, deny in) now
