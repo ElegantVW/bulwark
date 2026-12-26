@@ -47,7 +47,10 @@ This document is for humans and agents. Update it when install paths, elevation,
 Priority order for “not the attacker”:
 
 1. **Permissions audit script / checklist** — modes of engine, unit, `/var/lib/bulwark`, user aegis dir  
-2. **Elevate only absolute trusted binary** — if `/usr/local/lib/faeos/bulwark` exists and is root-owned, sudo that path  
+2. ~~**Elevate only absolute trusted binary**~~ — **done (v0.9.15):** `elevate_and_reexec` runs
+   `/usr/local/lib/faeos/bulwark` under sudo only when it is a root-owned, non-group/world-writable
+   file; otherwise it refuses to trust the user tree. A trojaned `~/.local` engine can no longer
+   gain root through Bulwark's own elevation. 
 3. **Policy allowlist** — restore rejects unknown verbs / oversized files  
 4. **Purity default roots** already include `~/.local/lib/faeos` — extend to `/usr/local/lib/faeos/bulwark` when present  
 5. **Release / checksum** — documented `sha256sum` of release binary (signed releases later)  

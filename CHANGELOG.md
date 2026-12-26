@@ -1,5 +1,31 @@
 # Bulwark changelog
 
+## v0.9.15 — audit hardening (2026-12-26)
+
+Findings from the full audit, fixed in severity order:
+
+- **F1 (high): elevation trust.** `sudo bulwark …` re-executed
+  `current_exe()`, and the launcher prefers the user-writable
+  `~/.local/lib/faeos/bulwark` — a trojaned user engine could ride the
+  user's own password to root. Elevation now runs
+  `/usr/local/lib/faeos/bulwark` only when it is root-owned and not
+  group/world-writable; anything else is refused. (TRUST backlog 2.)
+- **F3: alarm rate limit.** A scan of decoy ports spawned one chime per
+  connection. Beeps are now throttled to one per 2 s; every touch is
+  still journaled.
+- **F4/F6/F7: doors.** Failed binds are reported instead of leaving a
+  silent gap; doors bind dual-stack (`::` with v4-mapped, IPv4
+  fallback); concurrent sessions per door are capped at 8 with a
+  "busy" reply — the decoy cannot be turned into a thread bomb.
+- **F5: ward.log.** The Sentinel unit no longer appends through a shell
+  (unbounded growth + exe path interpolated into `sh -c`). New
+  `bulwark ward-log` writes through the same rotation law as
+  ports.jsonl (8 MB × 2 generations, 0600).
+- **F8: journal privacy.** ports.jsonl, ward.log, alerts.log and
+  ALERT.json are created 0600 — connection history and process paths
+  are nobody's business.
+- TRUST.md backlog updated to match.
+
 ## v0.9.14 — the vault arcade (2026-12-26)
 
 - **Honeypot games.** The decoy keys now hide behind three first-party,

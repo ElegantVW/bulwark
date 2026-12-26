@@ -383,10 +383,18 @@ fn tripwire(port: u16, set: &str, peer: &str, bytes: usize, why: &str, note: Str
     a.last_bytes = bytes;
     let _ = fs::create_dir_all(vault_dir());
     let _ = fs::write(alert_path(), serde_json::to_string_pretty(&a).unwrap_or_default());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(alert_path(), fs::Permissions::from_mode(0o600));
+    }
     let line = format!("{ts} touch port {port} ({set}) from {peer} ({bytes}B) [{why}] {note}\n");
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(alerts_log_path())
     {
         let _ = f.write_all(line.as_bytes());
@@ -395,7 +403,36 @@ fn tripwire(port: u16, set: &str, peer: &str, bytes: usize, why: &str, note: Str
     play_beep();
 }
 
+/// Minimum gap between alarm sounds. A port scan that knocks 200 times
+/// must not spawn 200 chimes — the journal keeps every touch, the speaker
+/// gets at most one per gap.
+const BEEP_GAP_MS: u64 = 2000;
+
+fn beep_allowed(now_ms: u64, last: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    let prev = last.load(Ordering::Relaxed);
+    // 0 = never beeped; first knock always rings
+    if prev != 0 && (now_ms < prev || now_ms - prev < BEEP_GAP_MS) {
+        return false;
+    }
+    last.store(now_ms, Ordering::Relaxed);
+    true
+}
+
+fn beep_clock() -> &'static std::sync::atomic::AtomicU64 {
+    use std::sync::atomic::AtomicU64;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    &LAST
+}
+
 fn play_beep() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if !beep_allowed(now, beep_clock()) {
+        return;
+    }
     let wav = beep_path();
     if !wav.is_file() {
         return;
@@ -477,27 +514,75 @@ pub fn serve(spec: &str) -> Result<()> {
     if ports.is_empty() {
         bail!("no ports to open (e.g. --ports 2121,8022,1337)");
     }
-    let mut handles = Vec::new();
+    // Bind every door up front: a port that cannot open is REPORTED, never
+    // a silent gap between the summary line and reality.
+    let mut doors: Vec<(TcpListener, u16, String, &'static str)> = Vec::new();
     for (i, port) in ports.iter().enumerate() {
         let set = SETS[i % SETS.len()].to_string();
-        let port = *port;
-        handles.push(thread::spawn(move || {
-            if let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) {
-                for stream in listener.incoming().flatten() {
-                    handle_conn(stream, port, &set, true);
-                }
-            }
-        }));
+        match bind_door(*port) {
+            Ok((listener, fam)) => doors.push((listener, *port, set, fam)),
+            Err(e) => eprintln!("✦ vault door {port} did not open: {e}"),
+        }
     }
+    if doors.is_empty() {
+        bail!("no door could be opened — ports taken or privileged?");
+    }
+    let opened: Vec<String> = doors
+        .iter()
+        .map(|(_, p, s, f)| format!("{p}/{s}/{f}"))
+        .collect();
     println!(
-        "✦ vault doors open: {:?} as {} — Ctrl-C to close",
-        ports,
+        "✦ vault doors open: {} as {} — Ctrl-C to close",
+        opened.join(" · "),
         whoami()
     );
+    let mut handles = Vec::new();
+    for (listener, port, set, _) in doors {
+        handles.push(thread::spawn(move || serve_door(listener, port, &set)));
+    }
     for h in handles {
         let _ = h.join();
     }
     Ok(())
+}
+
+/// Dual-stack when the host allows it ("::" with v4-mapped covers both
+/// families), else fall back to IPv4 only — a v6 stranger should meet the
+/// same decoy door as a v4 one.
+fn bind_door(port: u16) -> anyhow::Result<(TcpListener, &'static str)> {
+    match TcpListener::bind(("::", port)) {
+        Ok(l) => Ok((l, "v4+v6")),
+        Err(v6_err) => TcpListener::bind(("0.0.0.0", port))
+            .map(|l| (l, "v4"))
+            .map_err(|v4_err| {
+                anyhow::anyhow!("ipv6: {v6_err}; ipv4: {v4_err}")
+            }),
+    }
+}
+
+/// How many games/handshakes one door serves at once. Past the cap the
+/// peer gets "busy" — the decoy cannot be turned into a thread bomb
+/// against its own house.
+const MAX_DOOR_SESSIONS: usize = 8;
+
+fn serve_door(listener: TcpListener, port: u16, set: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let live = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming().flatten() {
+        if live.load(Ordering::Relaxed) >= MAX_DOOR_SESSIONS {
+            let mut s = stream;
+            let _ = s.write_all(b"\r\nthe keep is busy - come back later\r\n");
+            continue;
+        }
+        live.fetch_add(1, Ordering::Relaxed);
+        let set = set.to_string();
+        let live2 = live.clone();
+        thread::spawn(move || {
+            handle_conn(stream, port, &set, true);
+            live2.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
 }
 
 fn whoami() -> String {
@@ -814,4 +899,17 @@ mod tests {
         // a fresh timestamp is after its own cutoff
         assert!(ts >= cutoff.as_str());
     }
+    #[test]
+    fn alarm_never_chimes_faster_than_the_gap() {
+        use std::sync::atomic::AtomicU64;
+        let clock = AtomicU64::new(0);
+        assert!(beep_allowed(1_000, &clock));
+        // within the gap: refused, clock unchanged
+        assert!(!beep_allowed(1_000 + BEEP_GAP_MS - 1, &clock));
+        // after the gap: allowed again
+        assert!(beep_allowed(1_000 + BEEP_GAP_MS, &clock));
+        // clock going backwards (suspended machine): refused, not spammed
+        assert!(!beep_allowed(500, &clock));
+    }
 }
+

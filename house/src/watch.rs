@@ -99,7 +99,13 @@ pub fn append_event_ret(path: &Path, ev: &PortEvent, ret: &Retention) -> Result<
         crate::paths::chown_invoking_user(parent);
     }
     rotate_if_needed_ret(path, ret);
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600) // connection history + process paths are nobody's business
+        .open(path)?;
     writeln!(f, "{}", ev.to_jsonl())?;
     crate::paths::chown_invoking_user(path);
     Ok(())

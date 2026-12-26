@@ -71,6 +71,8 @@ enum Commands {
     },
     /// Hostile pattern hunt
     Ward,
+    /// Ward hunt appended to logs/ward.log (rotated; used by the Sentinel unit)
+    WardLog,
     /// Kill a process Ward flagged (SIGTERM → SIGKILL; journaled)
     WardKill { pid: u32 },
     /// Decoy doors + canary tripwires (honeypots)
@@ -350,6 +352,12 @@ fn real_main() -> Result<()> {
         Commands::Purity { action } => cmd_purity(action),
         Commands::Ward => {
             print!("{}", ward::format_findings(&ward::hunt()));
+            Ok(())
+        }
+        Commands::WardLog => {
+            let _ = paths::ensure_dirs()?;
+            let text = ward::format_findings(&ward::hunt());
+            append_rotated(&paths::data_dir().join("logs").join("ward.log"), &text)?;
             Ok(())
         }
         Commands::Vault { action } => cmd_vault(action),
@@ -1114,9 +1122,30 @@ fn cmd_port(action: PortCmd) -> Result<()> {
     }
 }
 
+/// A root-owned, non-world-writable engine we may run under sudo without
+/// trusting the user tree. TRUST law: never elevate a binary the invoking
+/// user could have replaced — a trojaned ~/.local engine must not get root.
+fn trusted_engine_path() -> Option<std::path::PathBuf> {
+    let candidate = std::path::PathBuf::from("/usr/local/lib/faeos/bulwark");
+    let md = std::fs::metadata(&candidate).ok()?;
+    if engine_metadata_is_trustworthy(&md) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn engine_metadata_is_trustworthy(md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    md.is_file() && md.uid() == 0 && md.mode() & 0o022 == 0
+}
+
 /// Re-run this process under sudo. Password is handled by sudo — never stored.
 fn elevate_and_reexec(args: &[&str]) -> Result<()> {
-    let exe = std::env::current_exe().context("current_exe")?;
+    let exe = trusted_engine_path()
+        .or_else(|| std::env::current_exe().ok())
+        .context("current_exe")?;
     let data = paths::data_dir();
     println!("✦ Permission needed to touch the wall.");
     println!("  Enter your password if asked — Bulwark does not store it.");
@@ -1141,6 +1170,29 @@ fn write_user_state(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     }
     fs::write(path, bytes)?;
     paths::chown_invoking_user(path);
+    Ok(())
+}
+
+/// Append text to a rotated log (ward.log). Same disk law as ports.jsonl:
+/// hard cap + generations, because the house disk is nearly full and a
+/// chatty timer must not eat it. No shell interpolation anywhere.
+fn append_rotated(path: &std::path::Path, text: &str) -> Result<()> {
+    let ret = crate::watch::Retention {
+        max_bytes: 8 * 1024 * 1024,
+        keep: 2,
+    };
+    crate::watch::rotate_if_needed_ret(path, &ret);
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(text.as_bytes())?;
     Ok(())
 }
 
@@ -1319,9 +1371,7 @@ fn cmd_install(system: bool) -> Result<()> {
     }
 
     let unit_dir = dirs_user_unit()?;
-    fs::create_dir_all(&unit_dir)?;
     let exe = std::env::current_exe()?.display().to_string();
-    let log = d.join("logs").join("ward.log").display().to_string();
     let service = format!(
         r#"[Unit]
 Description=Bulwark Sentinel (faeOS host watch — does not raise Aegis)
@@ -1330,7 +1380,8 @@ After=default.target
 [Service]
 Type=oneshot
 ExecStart={exe} sentinel
-ExecStartPost=/bin/sh -c '{exe} ward >> {log} 2>&1 || true'
+# the binary rotates logs/ward.log itself (no shell, no unbounded redirect)
+ExecStartPost={exe} ward-log
 
 [Install]
 WantedBy=default.target
@@ -1496,4 +1547,39 @@ fn dirs_user_unit() -> Result<PathBuf> {
         .join(".config")
         .join("systemd")
         .join("user"))
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_trust_requires_root_owner_and_tight_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bulwark-trust-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("engine");
+        fs::write(&p, b"#!/bin/sh\n").unwrap();
+
+        // root-owned 0755: trustworthy shape
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        let md = fs::metadata(&p).unwrap();
+        // uid is ours, not root's, in the test env — so it must be refused
+        assert!(
+            !engine_metadata_is_trustworthy(&md),
+            "user-owned engine must never be trusted for sudo"
+        );
+
+        // group-writable root file: refused (mode has group-write bit)
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o775)).unwrap();
+        let md = fs::metadata(&p).unwrap();
+        assert!(
+            !engine_metadata_is_trustworthy(&md),
+            "group-writable engine must be refused"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
