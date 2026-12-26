@@ -282,10 +282,11 @@ fn conn_who(c: &Conn) -> String {
     }
 }
 
-/// Human lines for `port who`: one per live TCP connection. A loopback
-/// pair (client + server rows for the same wire) is printed once, from
-/// the client end, annotated with the serving process.
-pub fn conn_lines(conns: &[Conn], listeners: &[Listener]) -> Vec<String> {
+/// Structured rows for `port who` / the live stats frame: one per live
+/// TCP connection, columns [who, wire, note]. A loopback pair (client +
+/// server rows for the same wire) yields one row, from the client end,
+/// with the serving process in the note.
+pub fn conn_rows(conns: &[Conn], listeners: &[Listener]) -> Vec<Vec<String>> {
     use std::collections::{HashMap, HashSet};
     let mut served: HashSet<u16> = HashSet::new();
     for l in listeners {
@@ -297,7 +298,7 @@ pub fn conn_lines(conns: &[Conn], listeners: &[Listener]) -> Vec<String> {
     for c in conns {
         by_end.insert((c.local.clone(), c.remote.clone()), c);
     }
-    let mut lines = Vec::new();
+    let mut rows = Vec::new();
     for c in conns {
         let lport = crate::words::listener_port(&c.local).unwrap_or(0);
         let rport = crate::words::listener_port(&c.remote).unwrap_or(0);
@@ -307,32 +308,28 @@ pub fn conn_lines(conns: &[Conn], listeners: &[Listener]) -> Vec<String> {
             if served.contains(&lport) && !served.contains(&rport) {
                 continue;
             }
-            lines.push(format!(
-                "{:<26} {} → {}   (served by {})",
+            rows.push(vec![
                 conn_who(c),
-                c.local,
-                c.remote,
-                conn_who(peer)
-            ));
+                format!("{} → {}", c.local, c.remote),
+                format!("served by {}", conn_who(peer)),
+            ]);
         } else if served.contains(&rport) {
-            lines.push(format!(
-                "{:<26} {} → {}   (inbound to a served port)",
+            rows.push(vec![
                 conn_who(c),
-                c.local,
-                c.remote
-            ));
+                format!("{} → {}", c.local, c.remote),
+                "inbound to a served port".into(),
+            ]);
         } else {
-            lines.push(format!(
-                "{:<26} {} → {}",
+            rows.push(vec![
                 conn_who(c),
-                c.local,
-                c.remote
-            ));
+                format!("{} → {}", c.local, c.remote),
+                String::new(),
+            ]);
         }
     }
-    lines.sort();
-    lines.dedup();
-    lines
+    rows.sort_by(|a, b| a.concat().cmp(&b.concat()));
+    rows.dedup_by(|a, b| a.concat() == b.concat());
+    rows
 }
 
 #[cfg(test)]
@@ -369,11 +366,11 @@ mod tests {
             conn("127.0.0.1:52341", "127.0.0.1:8080", Some(7), Some("zen")),
         ];
         let listeners = vec![listener("127.0.0.1:8080")];
-        let lines = conn_lines(&conns, &listeners);
-        assert_eq!(lines.len(), 1, "pair must collapse to one line: {lines:?}");
-        assert!(lines[0].contains("zen(7)"), "{lines:?}");
-        assert!(lines[0].contains("served by llama-server(9)"), "{lines:?}");
-        assert!(lines[0].contains("127.0.0.1:8080"), "{lines:?}");
+        let rows = conn_rows(&conns, &listeners);
+        assert_eq!(rows.len(), 1, "pair must collapse to one row: {rows:?}");
+        assert!(rows[0][0].contains("zen(7)"), "{rows:?}");
+        assert!(rows[0][2].contains("served by llama-server(9)"), "{rows:?}");
+        assert!(rows[0][1].contains("127.0.0.1:8080"), "{rows:?}");
     }
 
     #[test]
@@ -384,10 +381,10 @@ mod tests {
             Some(3),
             Some("firefox"),
         )];
-        let lines = conn_lines(&conns, &[]);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("firefox(3)"), "{lines:?}");
-        assert!(lines[0].contains("1.2.3.4:443"), "{lines:?}");
+        let rows = conn_rows(&conns, &[]);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0][0].contains("firefox(3)"), "{rows:?}");
+        assert!(rows[0][1].contains("1.2.3.4:443"), "{rows:?}");
     }
 
     #[test]
@@ -399,8 +396,8 @@ mod tests {
             None,
         )];
         let listeners = vec![listener("0.0.0.0:22")];
-        let lines = conn_lines(&conns, &listeners);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("inbound to a served port"), "{lines:?}");
+        let rows = conn_rows(&conns, &listeners);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0][2].contains("inbound to a served port"), "{rows:?}");
     }
 }

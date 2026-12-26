@@ -7,6 +7,7 @@ mod paths;
 mod purity;
 mod router;
 mod sentinel;
+mod table;
 mod tui;
 mod tutorial;
 mod ward;
@@ -647,13 +648,13 @@ fn stats_sample(
     Ok((agg, rules.len()))
 }
 
-/// Who listens on each (proto, fam, port) right now, read from /proc
-/// sockets. The kernel counters cannot see processes — this is the
-/// honest snapshot taken beside them. "~" marks a cross-family catch
-/// (v6 socket serving v4 on a dual-stack bind).
-fn stats_listener_owners() -> std::collections::HashMap<(u8, u32, u16), String> {
+/// Who listens on each (proto, fam, port) right now, derived from a
+/// /proc listener scan. The kernel counters cannot see processes — this
+/// is the honest snapshot taken beside them. "~" marks a cross-family
+/// catch (v6 socket serving v4 on a dual-stack bind).
+fn stats_listener_owners(listeners: &[sentinel::Listener]) -> std::collections::HashMap<(u8, u32, u16), String> {
     let mut by: std::collections::HashMap<(u8, u32, u16), Vec<String>> = Default::default();
-    for l in sentinel::scan_listeners() {
+    for l in listeners {
         let Some(port) = words::listener_port(&l.local) else {
             continue;
         };
@@ -715,15 +716,21 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
     let every = every.max(1);
     let mut prev = stats_load_prev();
     loop {
-        let (agg, rule_count) = stats_sample(&mut nl)?;
-        let owners = stats_listener_owners();
+        let (agg, _rule_count) = stats_sample(&mut nl)?;
+        let listeners = sentinel::scan_listeners();
+        let owners = stats_listener_owners(&listeners);
         let now_ts = watch::now_rfc3339_ms();
         if live {
             print!("\x1b[2J\x1b[1;1H");
         }
-        println!("bulwark aegis stats — {now_ts}");
-        println!("chain   fam  proto port  verdict  who                              packets      bytes      delta");
+        let live_hint = if live {
+            format!("  (live: every {every}s, Ctrl-C to leave)")
+        } else {
+            String::new()
+        };
+        println!("bulwark aegis stats — {now_ts}{live_hint}");
         let mut journaled = 0usize;
+        let mut vrows: Vec<Vec<String>> = Vec::new();
         for ((chain, proto, port, verdict, src_len), cur) in &agg {
             let delta = watch::counter_delta(
                 prev.get(&(chain.clone(), *proto, *port, *verdict, *src_len))
@@ -738,17 +745,17 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
                     owners.get(&(*proto, alt, *port)).map(|w| format!("~{w}"))
                 })
                 .unwrap_or_else(|| "-".into());
-            println!(
-                "{:<7} {:<4} {:<5} {:<5} {:<8} {:<32} {:<12} {:<10} +{delta}",
-                chain,
-                stats_fam_name(*src_len),
-                stats_proto_name(*proto),
-                port,
-                stats_verdict_name(*verdict),
-                who,
-                cur.packets,
-                cur.bytes
-            );
+            vrows.push(vec![
+                chain.clone(),
+                stats_fam_name(*src_len).into(),
+                stats_proto_name(*proto).into(),
+                port.to_string(),
+                stats_verdict_name(*verdict).into(),
+                who.clone(),
+                cur.packets.to_string(),
+                cur.bytes.to_string(),
+                format!("+{delta}"),
+            ]);
             if delta > 0 {
                 let ev = watch::PortEvent {
                     ts: now_ts.clone(),
@@ -771,9 +778,30 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
                 }
             }
         }
-        if rule_count == 0 {
+        println!("firewall verdicts (kernel counters)");
+        if vrows.is_empty() {
             println!("(no rules found — is the wall raised? sudo bulwark aegis apply desktop)");
+        } else {
+            print!(
+                "{}",
+                table::render_table(
+                    &["chain", "fam", "proto", "port", "verdict", "who", "packets", "bytes", "delta"],
+                    &vrows
+                )
+            );
         }
+        println!();
+        println!("the wire right now (tcp ESTABLISHED, from /proc)");
+        let crows = sentinel::conn_rows(&sentinel::scan_connections(), &listeners);
+        if crows.is_empty() {
+            println!("(no established connections right now)");
+        } else {
+            print!(
+                "{}",
+                table::render_table(&["who", "wire", "note"], &crows)
+            );
+        }
+        println!();
 
         // save the new snapshot (format unchanged: src_len stays the fam key)
         let mut out = serde_json::json!({ "ts": now_ts, "rules": [] });
@@ -795,7 +823,6 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
             return Ok(());
         }
         println!();
-        println!("(live: refreshing every {every}s — Ctrl-C to leave)");
         std::thread::sleep(Duration::from_secs(every));
         prev = agg;
     }
@@ -820,13 +847,12 @@ fn cmd_port_who() -> Result<()> {
     }
     let conns = sentinel::scan_connections();
     let listeners = sentinel::scan_listeners();
+    let rows = sentinel::conn_rows(&conns, &listeners);
     println!("who owns the wire right now (tcp ESTABLISHED, from /proc)");
-    let lines = sentinel::conn_lines(&conns, &listeners);
-    for l in &lines {
-        println!("{l}");
-    }
-    if lines.is_empty() {
+    if rows.is_empty() {
         println!("(no established connections right now)");
+    } else {
+        print!("{}", table::render_table(&["who", "wire", "note"], &rows));
     }
     Ok(())
 }
