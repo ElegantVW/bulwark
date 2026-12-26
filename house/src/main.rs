@@ -715,20 +715,12 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
     let mut nl = netlink::Netlink::open().context("open netlink (need root / CAP_NET_ADMIN)")?;
     let every = every.max(1);
     let mut prev = stats_load_prev();
+    let mut first_frame = true;
     loop {
         let (agg, _rule_count) = stats_sample(&mut nl)?;
         let listeners = sentinel::scan_listeners();
         let owners = stats_listener_owners(&listeners);
         let now_ts = watch::now_rfc3339_ms();
-        if live {
-            print!("\x1b[2J\x1b[1;1H");
-        }
-        let live_hint = if live {
-            format!("  (live: every {every}s, Ctrl-C to leave)")
-        } else {
-            String::new()
-        };
-        println!("bulwark aegis stats — {now_ts}{live_hint}");
         let mut journaled = 0usize;
         let mut vrows: Vec<Vec<String>> = Vec::new();
         for ((chain, proto, port, verdict, src_len), cur) in &agg {
@@ -778,41 +770,92 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
                 }
             }
         }
-        println!("firewall verdicts (kernel counters)");
-        let term_w = table::terminal_width();
-        if vrows.is_empty() {
-            println!("(no rules found — is the wall raised? sudo bulwark aegis apply desktop)");
+        let crows_all = sentinel::conn_rows(&sentinel::scan_connections(), &listeners);
+        if live {
+            // compact fixed-height frame: only what moved + notable wires
+            let hhmmss = now_ts.get(11..19).unwrap_or(now_ts.as_str()).to_string();
+            let total_pk: u64 = agg.values().map(|c| c.packets).sum();
+            let mut f = String::new();
+            f.push_str(&format!(
+                "⟳ {hhmmss} live/{every}s — wall: {} rows · pk {total_pk} · wire: {} conn\n",
+                vrows.len(),
+                crows_all.len()
+            ));
+            f.push_str(" traffic\n");
+            let busy: Vec<&Vec<String>> = vrows.iter().filter(|r| r[6] != "0").collect();
+            if busy.is_empty() {
+                f.push_str("  (nothing counted since start)\n");
+            } else {
+                for r in &busy {
+                    f.push_str(&format!(
+                        "  :{} {}/{} {} pk {} Δ{}\n",
+                        r[3], r[2], r[1], r[5], r[6], r[8]
+                    ));
+                }
+            }
+            f.push_str(" wire (inbound + local pairs)\n");
+            let notable: Vec<&Vec<String>> =
+                crows_all.iter().filter(|r| !r[2].is_empty()).collect();
+            if notable.is_empty() {
+                f.push_str("  (quiet)\n");
+            } else {
+                for r in notable.iter().take(6) {
+                    f.push_str(&format!("  {} {} — {}\n", r[0], r[1], r[2]));
+                }
+                if notable.len() > 6 {
+                    f.push_str(&format!("  (+{} more)\n", notable.len() - 6));
+                }
+            }
+            f.push_str(&format!(
+                " other conn: {} · Ctrl-C to leave\n",
+                crows_all.len() - notable.len()
+            ));
+            if first_frame {
+                print!("\x1b[2J");
+                first_frame = false;
+            }
+            // home + clear-to-end: redraw in place, scrollback untouched
+            print!("\x1b[H\x1b[J{f}");
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
         } else {
-            print!(
-                "{}",
-                table::render_table(
-                    &["chain", "fam", "proto", "port", "verdict", "who", "packets", "bytes", "delta"],
-                    &vrows,
-                    term_w
-                )
-            );
+            println!("bulwark aegis stats — {now_ts}");
+            println!("firewall verdicts (kernel counters)");
+            let term_w = table::terminal_width();
+            if vrows.is_empty() {
+                println!("(no rules found — is the wall raised? sudo bulwark aegis apply desktop)");
+            } else {
+                print!(
+                    "{}",
+                    table::render_table(
+                        &["chain", "fam", "proto", "port", "verdict", "who", "packets", "bytes", "delta"],
+                        &vrows,
+                        term_w
+                    )
+                );
+            }
+            println!();
+            println!("the wire right now (tcp ESTABLISHED, from /proc)");
+            let mut crows = crows_all.clone();
+            if crows.len() > 20 {
+                let extra = crows.len() - 20;
+                crows.truncate(20);
+                crows.push(vec![
+                    "…".into(),
+                    format!("(+{extra} more connections)"),
+                    String::new(),
+                ]);
+            }
+            if crows.is_empty() {
+                println!("(no established connections right now)");
+            } else {
+                print!(
+                    "{}",
+                    table::render_table(&["who", "wire", "note"], &crows, term_w)
+                );
+            }
+            println!();
         }
-        println!();
-        println!("the wire right now (tcp ESTABLISHED, from /proc)");
-        let mut crows = sentinel::conn_rows(&sentinel::scan_connections(), &listeners);
-        if crows.len() > 20 {
-            let extra = crows.len() - 20;
-            crows.truncate(20);
-            crows.push(vec![
-                "…".into(),
-                format!("(+{extra} more connections)"),
-                String::new(),
-            ]);
-        }
-        if crows.is_empty() {
-            println!("(no established connections right now)");
-        } else {
-            print!(
-                "{}",
-                table::render_table(&["who", "wire", "note"], &crows, term_w)
-            );
-        }
-        println!();
 
         // save the new snapshot (format unchanged: src_len stays the fam key)
         let mut out = serde_json::json!({ "ts": now_ts, "rules": [] });
