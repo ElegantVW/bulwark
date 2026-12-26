@@ -1,5 +1,19 @@
 # Bulwark changelog
 
+## v0.9.19 — highlight survives clipped rows (2026-12-26)
+
+- **Root cause of the missing highlights:** `fit_ansi` stripped *every*
+  ANSI escape when a line exceeded the box width, silently dropping the
+  REV highlight of any selected row with clipped text — long window
+  titles on the Windows screen (first row had the longest title) and
+  long exe paths on Processes. This also hid part of the earlier
+  "highlight skips" symptom; the pid-stable selection (v0.9.18) was
+  already correct. Truncation now preserves style codes and appends a
+  RESET so no style leaks into the box padding. Tests pin REV
+  preservation through truncation, inner color survival, and width
+  limits. Verified on the live TUI: the long-titled first Windows row
+  now shows its highlight while truncated.
+
 ## v0.9.18 — highlight that does not skip (2026-12-26)
 
 - **Pid-stable selection on the Processes and Windows screens.** The

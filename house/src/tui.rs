@@ -1532,26 +1532,25 @@ fn visible_width(s: &str) -> usize {
     n
 }
 
-/// Truncate by visible width, keep ANSI when possible (simple path: strip if too long).
+/// Truncate by visible width while KEEPING ANSI style codes intact.
+/// The old simple path stripped every escape on long lines, which silently
+/// dropped the REV highlight of any selected row whose text was clipped
+/// (long window titles, long exe paths). Now the style survives clipping
+/// and a RESET is appended so no style leaks into the box padding.
 fn fit_ansi(s: &str, max: usize) -> String {
     if visible_width(s) <= max {
         return s.to_string();
     }
-    // strip and truncate plain
-    let plain = strip_ansi(s);
-    let mut out: String = plain.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-fn strip_ansi(s: &str) -> String {
     let mut out = String::new();
+    let mut visible = 0usize;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             if chars.peek() == Some(&'[') {
                 chars.next();
+                out.push_str("\x1b[");
                 for x in chars.by_ref() {
+                    out.push(x);
                     if x.is_ascii_alphabetic() {
                         break;
                     }
@@ -1559,8 +1558,14 @@ fn strip_ansi(s: &str) -> String {
             }
             continue;
         }
+        if visible + 1 > max.saturating_sub(1) {
+            break;
+        }
         out.push(c);
+        visible += 1;
     }
+    out.push('…');
+    out.push_str(RESET);
     out
 }
 
@@ -1776,5 +1781,42 @@ mod selection_tests {
         let (mut idx, mut scroll) = (7usize, 3usize);
         derive_selection(empty, |r| r.0, &mut idx, &mut scroll, &mut sel);
         assert_eq!((idx, scroll, sel), (0, 0, None));
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    #[test]
+    fn short_line_is_untouched() {
+        let s = format!("{REV}hello{SGR0}");
+        assert_eq!(fit_ansi(&s, 80), s);
+    }
+
+    #[test]
+    fn long_highlighted_line_keeps_rev_and_resets() {
+        let s = format!("{REV}{}{SGR0}", "x".repeat(200));
+        let out = fit_ansi(&s, 20);
+        assert!(out.contains("\x1b[7m"), "REV must survive truncation: {out:?}");
+        assert!(out.ends_with(RESET), "must reset style at the end: {out:?}");
+        assert!(out.contains('…'));
+        assert!(visible_width(&out) <= 20, "width {} > 20", visible_width(&out));
+    }
+
+    #[test]
+    fn long_plain_line_still_truncates_to_width() {
+        let s = "y".repeat(200);
+        let out = fit_ansi(&s, 10);
+        assert_eq!(visible_width(&out), 10);
+        assert!(out.ends_with(&format!("…{RESET}")));
+    }
+
+    #[test]
+    fn truncated_line_keeps_inner_colors() {
+        let s = format!("ab{}cd{}", DIM, "z".repeat(100));
+        let out = fit_ansi(&s, 8);
+        assert!(out.contains(DIM), "inner color code must survive: {out:?}");
+        assert!(visible_width(&out) <= 8);
     }
 }
