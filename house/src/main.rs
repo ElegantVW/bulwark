@@ -779,6 +779,7 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
             }
         }
         println!("firewall verdicts (kernel counters)");
+        let term_w = table::terminal_width();
         if vrows.is_empty() {
             println!("(no rules found — is the wall raised? sudo bulwark aegis apply desktop)");
         } else {
@@ -786,19 +787,29 @@ fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
                 "{}",
                 table::render_table(
                     &["chain", "fam", "proto", "port", "verdict", "who", "packets", "bytes", "delta"],
-                    &vrows
+                    &vrows,
+                    term_w
                 )
             );
         }
         println!();
         println!("the wire right now (tcp ESTABLISHED, from /proc)");
-        let crows = sentinel::conn_rows(&sentinel::scan_connections(), &listeners);
+        let mut crows = sentinel::conn_rows(&sentinel::scan_connections(), &listeners);
+        if crows.len() > 20 {
+            let extra = crows.len() - 20;
+            crows.truncate(20);
+            crows.push(vec![
+                "…".into(),
+                format!("(+{extra} more connections)"),
+                String::new(),
+            ]);
+        }
         if crows.is_empty() {
             println!("(no established connections right now)");
         } else {
             print!(
                 "{}",
-                table::render_table(&["who", "wire", "note"], &crows)
+                table::render_table(&["who", "wire", "note"], &crows, term_w)
             );
         }
         println!();
@@ -852,7 +863,10 @@ fn cmd_port_who() -> Result<()> {
     if rows.is_empty() {
         println!("(no established connections right now)");
     } else {
-        print!("{}", table::render_table(&["who", "wire", "note"], &rows));
+        print!(
+            "{}",
+            table::render_table(&["who", "wire", "note"], &rows, table::terminal_width())
+        );
     }
     Ok(())
 }

@@ -313,7 +313,8 @@ pub fn conn_rows(conns: &[Conn], listeners: &[Listener]) -> Vec<Vec<String>> {
                 format!("{} → {}", c.local, c.remote),
                 format!("served by {}", conn_who(peer)),
             ]);
-        } else if served.contains(&rport) {
+        } else if served.contains(&lport) {
+            // our end of the wire is a listening port: this is inbound
             rows.push(vec![
                 conn_who(c),
                 format!("{} → {}", c.local, c.remote),
@@ -389,9 +390,10 @@ mod tests {
 
     #[test]
     fn inbound_to_served_port_is_marked() {
+        // true inbound: OUR end is the listening port
         let conns = vec![conn(
-            "192.168.1.9:51000",
             "192.168.1.5:22",
+            "192.168.1.9:51000",
             None,
             None,
         )];
@@ -399,5 +401,21 @@ mod tests {
         let rows = conn_rows(&conns, &listeners);
         assert_eq!(rows.len(), 1);
         assert!(rows[0][2].contains("inbound to a served port"), "{rows:?}");
+    }
+
+    #[test]
+    fn outbound_to_a_port_that_also_listens_locally_is_not_inbound() {
+        // dialing OUT to :443 on some server must not be called inbound
+        // just because something local also listens on 443
+        let conns = vec![conn(
+            "192.168.1.227:34398",
+            "178.21.23.139:443",
+            Some(838228),
+            Some("zen-bin"),
+        )];
+        let listeners = vec![listener("0.0.0.0:443")];
+        let rows = conn_rows(&conns, &listeners);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0][2].contains("inbound"), "{rows:?}");
     }
 }
