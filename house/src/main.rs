@@ -125,7 +125,14 @@ enum AegisCmd {
         action: PortCmd,
     },
     /// Dump live verdict counters, journal the deltas (needs root)
-    Stats,
+    Stats {
+        /// Keep redrawing the table until Ctrl-C
+        #[arg(long)]
+        live: bool,
+        /// Seconds between live refreshes
+        #[arg(long, default_value_t = 2)]
+        every: u64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -498,11 +505,18 @@ fn cmd_aegis(action: AegisCmd) -> Result<()> {
         }
         AegisCmd::Profile { action } => cmd_profile(action),
         AegisCmd::Port { action } => cmd_port(action),
-        AegisCmd::Stats => {
+        AegisCmd::Stats { live, every } => {
             if !paths::euid_root() {
-                return elevate_and_reexec(&["aegis", "stats"]);
+                let every_s = every.to_string();
+                let mut args: Vec<&str> = vec!["aegis", "stats"];
+                if live {
+                    args.push("--live");
+                    args.push("--every");
+                    args.push(&every_s);
+                }
+                return elevate_and_reexec(&args);
             }
-            cmd_aegis_stats()
+            cmd_aegis_stats(live, every)
         }
     }
 }
@@ -572,27 +586,51 @@ fn log_port_change(event: &str, note: &str) {
 /// journals the deltas (`why: aegis-verdicts`), and prints the table.
 /// Root only — reading kernel rules needs CAP_NET_ADMIN, so run it via the
 /// normal elevation path. The wall must be raised: counters live on rules.
-fn cmd_aegis_stats() -> Result<()> {
-    use std::collections::BTreeMap;
-    let _ = paths::ensure_dirs()?;
-    let mut nl = netlink::Netlink::open().context("open netlink (need root / CAP_NET_ADMIN)")?;
+type StatsKey = (String, u8, u16, u32, u32); // chain, proto, port, verdict, src_len(fam)
+
+#[derive(Default, Clone, Copy)]
+struct StatsCur {
+    packets: u64,
+    bytes: u64,
+}
+
+fn stats_proto_name(p: u8) -> &'static str {
+    match p {
+        6 => "tcp",
+        17 => "udp",
+        _ => "?",
+    }
+}
+
+fn stats_verdict_name(v: u32) -> &'static str {
+    match v {
+        netlink::NF_ACCEPT => "accept",
+        netlink::NF_DROP => "drop",
+        _ => "other",
+    }
+}
+
+fn stats_fam_name(src_len: u32) -> &'static str {
+    match src_len {
+        4 => "ip",
+        16 => "ip6",
+        _ => "?",
+    }
+}
+
+/// One pass over the live "bulwark" rules: dump + aggregate counters.
+fn stats_sample(
+    nl: &mut netlink::Netlink,
+) -> Result<(std::collections::BTreeMap<StatsKey, StatsCur>, usize)> {
     let seq = nl.next_seq();
     let msg = netlink::msg_get_rule_dump(
         seq,
         netlink::family_byte(aegis::policy::Family::Inet),
         "bulwark",
     );
-    // send without waiting for a single ACK — the dump streams after it
-    let reply = send_and_collect_dump(&mut nl, &msg)?;
+    let reply = send_and_collect_dump(nl, &msg)?;
     let rules = netlink::parse_rules_reply(&reply);
-
-    // aggregate per (chain, proto, port, verdict, src_len)
-    #[derive(Default, Clone, Copy)]
-    struct Cur {
-        packets: u64,
-        bytes: u64,
-    }
-    let mut agg: BTreeMap<(String, u8, u16, u32, u32), Cur> = BTreeMap::new();
+    let mut agg: std::collections::BTreeMap<StatsKey, StatsCur> = Default::default();
     for r in &rules {
         let (Some(port), Some(verdict)) = (r.port, r.verdict) else {
             continue;
@@ -604,13 +642,48 @@ fn cmd_aegis_stats() -> Result<()> {
         e.packets += r.counter_packets.unwrap_or(0);
         e.bytes += r.counter_bytes.unwrap_or(0);
     }
+    Ok((agg, rules.len()))
+}
 
-    // previous snapshot
-    let prev: BTreeMap<(String, u8, u16, u32, u32), Cur> = fs::read_to_string(paths::aegis_stats_path())
+/// Who listens on each (proto, fam, port) right now, read from /proc
+/// sockets. The kernel counters cannot see processes — this is the
+/// honest snapshot taken beside them. "~" marks a cross-family catch
+/// (v6 socket serving v4 on a dual-stack bind).
+fn stats_listener_owners() -> std::collections::HashMap<(u8, u32, u16), String> {
+    let mut by: std::collections::HashMap<(u8, u32, u16), Vec<String>> = Default::default();
+    for l in sentinel::scan_listeners() {
+        let Some(port) = words::listener_port(&l.local) else {
+            continue;
+        };
+        let (pnum, fam): (u8, u32) = if l.proto.starts_with("tcp") {
+            (6, if l.proto.ends_with('6') { 16 } else { 4 })
+        } else if l.proto.starts_with("udp") {
+            (17, if l.proto.ends_with('6') { 16 } else { 4 })
+        } else {
+            continue;
+        };
+        let who = match (l.pid, &l.comm) {
+            (Some(pid), Some(comm)) => format!("{comm}({pid})"),
+            (Some(pid), None) => format!("pid {pid}"),
+            _ => "unknown".into(),
+        };
+        by.entry((pnum, fam, port)).or_default().push(who);
+    }
+    let mut out = std::collections::HashMap::new();
+    for (k, mut who) in by {
+        who.sort();
+        who.dedup();
+        out.insert(k, who.join(","));
+    }
+    out
+}
+
+fn stats_load_prev() -> std::collections::BTreeMap<StatsKey, StatsCur> {
+    fs::read_to_string(paths::aegis_stats_path())
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .map(|v| {
-            let mut m = BTreeMap::new();
+            let mut m = std::collections::BTreeMap::new();
             if let Some(arr) = v.get("rules").and_then(|x| x.as_array()) {
                 for e in arr {
                     let key = (
@@ -622,7 +695,7 @@ fn cmd_aegis_stats() -> Result<()> {
                     );
                     m.insert(
                         key,
-                        Cur {
+                        StatsCur {
                             packets: e.get("packets").and_then(|x| x.as_u64()).unwrap_or(0),
                             bytes: e.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0),
                         },
@@ -631,84 +704,99 @@ fn cmd_aegis_stats() -> Result<()> {
             }
             m
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    // print + journal deltas
-    let now_ts = watch::now_rfc3339_ms();
-    let proto_name = |p: u8| match p {
-        6 => "tcp",
-        17 => "udp",
-        _ => "?",
-    };
-    let verdict_name = |v: u32| match v {
-        netlink::NF_ACCEPT => "accept",
-        netlink::NF_DROP => "drop",
-        _ => "other",
-    };
-    let fam_name = |src_len: u32| match src_len {
-        4 => "ip",
-        16 => "ip6",
-        _ => "?",
-    };
-    println!("chain   fam  proto port  verdict  packets      bytes      delta");
-    let mut journaled = 0usize;
-    for ((chain, proto, port, verdict, src_len), cur) in &agg {
-        let delta = watch::counter_delta(
-            prev.get(&(chain.clone(), *proto, *port, *verdict, *src_len))
-                .map(|p| p.packets),
-            cur.packets,
-        );
-        println!(
-            "{:<7} {:<4} {:<5} {:<5} {:<8} {:<12} {:<10} +{delta}",
-            chain,
-            fam_name(*src_len),
-            proto_name(*proto),
-            port,
-            verdict_name(*verdict),
-            cur.packets,
-            cur.bytes
-        );
-        if delta > 0 {
-            let ev = watch::PortEvent {
-                ts: now_ts.clone(),
-                event: verdict_name(*verdict).into(),
-                proto: Some(proto_name(*proto).into()),
-                local: Some(format!("{} port {port}", fam_name(*src_len))),
-                state: None,
-                pid: None,
-                comm: None,
-                exe: None,
-                bytes: Some(cur.bytes),
-                packets: Some(delta),
-                why: "aegis-verdicts".into(),
-                note: Some(format!("{delta} packet(s) {verdict} since last stats")),
-            };
-            if watch::append_event(&paths::ports_log_path(), &ev).is_ok() {
-                journaled += 1;
+fn cmd_aegis_stats(live: bool, every: u64) -> Result<()> {
+    let _ = paths::ensure_dirs()?;
+    let mut nl = netlink::Netlink::open().context("open netlink (need root / CAP_NET_ADMIN)")?;
+    let every = every.max(1);
+    let mut prev = stats_load_prev();
+    loop {
+        let (agg, rule_count) = stats_sample(&mut nl)?;
+        let owners = stats_listener_owners();
+        let now_ts = watch::now_rfc3339_ms();
+        if live {
+            print!("\x1b[2J\x1b[1;1H");
+        }
+        println!("bulwark aegis stats — {now_ts}");
+        println!("chain   fam  proto port  verdict  who                              packets      bytes      delta");
+        let mut journaled = 0usize;
+        for ((chain, proto, port, verdict, src_len), cur) in &agg {
+            let delta = watch::counter_delta(
+                prev.get(&(chain.clone(), *proto, *port, *verdict, *src_len))
+                    .map(|p| p.packets),
+                cur.packets,
+            );
+            let who = owners
+                .get(&(*proto, *src_len, *port))
+                .cloned()
+                .or_else(|| {
+                    let alt = if *src_len == 16 { 4 } else { 16 };
+                    owners.get(&(*proto, alt, *port)).map(|w| format!("~{w}"))
+                })
+                .unwrap_or_else(|| "-".into());
+            println!(
+                "{:<7} {:<4} {:<5} {:<5} {:<8} {:<32} {:<12} {:<10} +{delta}",
+                chain,
+                stats_fam_name(*src_len),
+                stats_proto_name(*proto),
+                port,
+                stats_verdict_name(*verdict),
+                who,
+                cur.packets,
+                cur.bytes
+            );
+            if delta > 0 {
+                let ev = watch::PortEvent {
+                    ts: now_ts.clone(),
+                    event: stats_verdict_name(*verdict).into(),
+                    proto: Some(stats_proto_name(*proto).into()),
+                    local: Some(format!("{} port {port}", stats_fam_name(*src_len))),
+                    state: None,
+                    pid: None,
+                    comm: None,
+                    exe: None,
+                    bytes: Some(cur.bytes),
+                    packets: Some(delta),
+                    why: "aegis-verdicts".into(),
+                    note: Some(format!(
+                        "{delta} packet(s) {verdict} since last stats (who: {who})"
+                    )),
+                };
+                if watch::append_event(&paths::ports_log_path(), &ev).is_ok() {
+                    journaled += 1;
+                }
             }
         }
-    }
-    if rules.is_empty() {
-        println!("(no rules found — is the wall raised? sudo bulwark aegis apply desktop)");
-    }
-
-    // save the new snapshot
-    let mut out = serde_json::json!({ "ts": now_ts, "rules": [] });
-    if let Some(arr) = out.get_mut("rules").and_then(|x| x.as_array_mut()) {
-        for ((chain, proto, port, verdict, src_len), cur) in &agg {
-            arr.push(serde_json::json!({
-                "chain": chain, "proto": proto, "port": port,
-                "verdict": verdict, "src_len": src_len,
-                "packets": cur.packets, "bytes": cur.bytes,
-            }));
+        if rule_count == 0 {
+            println!("(no rules found — is the wall raised? sudo bulwark aegis apply desktop)");
         }
+
+        // save the new snapshot (format unchanged: src_len stays the fam key)
+        let mut out = serde_json::json!({ "ts": now_ts, "rules": [] });
+        if let Some(arr) = out.get_mut("rules").and_then(|x| x.as_array_mut()) {
+            for ((chain, proto, port, verdict, src_len), cur) in &agg {
+                arr.push(serde_json::json!({
+                    "chain": chain, "proto": proto, "port": port,
+                    "verdict": verdict, "src_len": src_len,
+                    "packets": cur.packets, "bytes": cur.bytes,
+                }));
+            }
+        }
+        write_user_state(&paths::aegis_stats_path(), serde_json::to_string_pretty(&out)?.as_bytes())?;
+        if !live {
+            println!(
+                "✦ {journaled} verdict delta(s) journaled → {}",
+                paths::ports_log_path().display()
+            );
+            return Ok(());
+        }
+        println!();
+        println!("(live: refreshing every {every}s — Ctrl-C to leave)");
+        std::thread::sleep(Duration::from_secs(every));
+        prev = agg;
     }
-    write_user_state(&paths::aegis_stats_path(), serde_json::to_string_pretty(&out)?.as_bytes())?;
-    println!(
-        "✦ {journaled} verdict delta(s) journaled → {}",
-        paths::ports_log_path().display()
-    );
-    Ok(())
 }
 
 /// Send a dump request and collect the full reply stream.
