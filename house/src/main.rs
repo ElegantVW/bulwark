@@ -184,6 +184,8 @@ enum PortCmd {
         #[arg(long)]
         no_deadman: bool,
     },
+    /// Show who owns each end of every live TCP connection (needs root)
+    Who,
 }
 
 #[derive(Subcommand, Debug)]
@@ -808,6 +810,27 @@ fn send_and_collect_dump(nl: &mut netlink::Netlink, msg: &[u8]) -> Result<Vec<u8
     nl.recv_dump()
 }
 
+/// `aegis port who` — who owns each end of every live TCP connection.
+/// The counters see doors; /proc sees the hallway. This is the hallway.
+/// Full attribution needs root (other users' /proc is hidden), so the
+/// command re-execs through sudo like the rest of aegis.
+fn cmd_port_who() -> Result<()> {
+    if !paths::euid_root() {
+        return elevate_and_reexec(&["aegis", "port", "who"]);
+    }
+    let conns = sentinel::scan_connections();
+    let listeners = sentinel::scan_listeners();
+    println!("who owns the wire right now (tcp ESTABLISHED, from /proc)");
+    let lines = sentinel::conn_lines(&conns, &listeners);
+    for l in &lines {
+        println!("{l}");
+    }
+    if lines.is_empty() {
+        println!("(no established connections right now)");
+    }
+    Ok(())
+}
+
 fn cmd_profile(action: ProfileCmd) -> Result<()> {
     let _ = paths::ensure_dirs()?;
     match action {
@@ -874,6 +897,9 @@ fn profile_name_check(name: &str) -> Result<()> {
 
 fn cmd_port(action: PortCmd) -> Result<()> {
     let _ = paths::ensure_dirs()?;
+    if let PortCmd::Who = action {
+        return cmd_port_who();
+    }
     let (open, proto, port, from, deadman, no_deadman) = match action {
         PortCmd::Open {
             proto,
@@ -888,6 +914,8 @@ fn cmd_port(action: PortCmd) -> Result<()> {
             deadman,
             no_deadman,
         } => (false, proto, port, None, deadman, no_deadman),
+        // handled by the early return above; match must still be total
+        PortCmd::Who => unreachable!("PortCmd::Who handled before this match"),
     };
     if proto != "tcp" && proto != "udp" {
         bail!("proto is tcp or udp, not '{proto}'");

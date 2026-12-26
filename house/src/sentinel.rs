@@ -207,3 +207,200 @@ pub fn save_snapshot(path: &PathBuf, snap: &Snapshot) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(snap).unwrap_or_else(|_| "{}".into());
     fs::write(path, text)
 }
+
+// ── established connections (who owns the wire) ──────────────────────
+
+/// One live TCP connection. Unlike Listener this carries the remote end,
+/// because a client (zen talking to Menagerie) owns an ephemeral port —
+/// it never shows up as a listener.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conn {
+    pub proto: String,
+    pub local: String,
+    pub remote: String,
+    pub inode: u64,
+    pub pid: Option<u32>,
+    pub comm: Option<String>,
+}
+
+/// Every established TCP connection, with the owning process when /proc
+/// reveals it (root sees all; a user sees only their own).
+pub fn scan_connections() -> Vec<Conn> {
+    let mut out = Vec::new();
+    out.extend(parse_proc_net_conns("/proc/net/tcp", "tcp", true));
+    out.extend(parse_proc_net_conns("/proc/net/tcp6", "tcp6", false));
+    let inode_map = map_inode_to_pid();
+    for c in &mut out {
+        if let Some(pid) = inode_map.get(&c.inode).copied() {
+            c.pid = Some(pid);
+            c.comm = read_comm(pid);
+        }
+    }
+    out.sort_by(|a, b| (&a.local, &a.remote).cmp(&(&b.local, &b.remote)));
+    out
+}
+
+fn parse_proc_net_conns(path: &str, proto: &str, v4: bool) -> Vec<Conn> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if i == 0 {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let inode: u64 = cols[9].parse().unwrap_or(0);
+        if inode == 0 {
+            continue;
+        }
+        if parse_state(cols[3], proto) != "ESTABLISHED" {
+            continue;
+        }
+        let local = parse_addr(cols[1], v4).unwrap_or_else(|| cols[1].to_string());
+        let remote = parse_addr(cols[2], v4).unwrap_or_else(|| cols[2].to_string());
+        out.push(Conn {
+            proto: proto.to_string(),
+            local,
+            remote,
+            inode,
+            pid: None,
+            comm: None,
+        });
+    }
+    out
+}
+
+fn conn_who(c: &Conn) -> String {
+    match (c.pid, &c.comm) {
+        (Some(pid), Some(comm)) => format!("{comm}({pid})"),
+        (Some(pid), None) => format!("pid {pid}"),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Human lines for `port who`: one per live TCP connection. A loopback
+/// pair (client + server rows for the same wire) is printed once, from
+/// the client end, annotated with the serving process.
+pub fn conn_lines(conns: &[Conn], listeners: &[Listener]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    let mut served: HashSet<u16> = HashSet::new();
+    for l in listeners {
+        if let Some(p) = crate::words::listener_port(&l.local) {
+            served.insert(p);
+        }
+    }
+    let mut by_end: HashMap<(String, String), &Conn> = HashMap::new();
+    for c in conns {
+        by_end.insert((c.local.clone(), c.remote.clone()), c);
+    }
+    let mut lines = Vec::new();
+    for c in conns {
+        let lport = crate::words::listener_port(&c.local).unwrap_or(0);
+        let rport = crate::words::listener_port(&c.remote).unwrap_or(0);
+        if let Some(peer) = by_end.get(&(c.remote.clone(), c.local.clone())).copied() {
+            // loopback pair: the server end (local port is a listener)
+            // is skipped; the client end prints both owners.
+            if served.contains(&lport) && !served.contains(&rport) {
+                continue;
+            }
+            lines.push(format!(
+                "{:<26} {} → {}   (served by {})",
+                conn_who(c),
+                c.local,
+                c.remote,
+                conn_who(peer)
+            ));
+        } else if served.contains(&rport) {
+            lines.push(format!(
+                "{:<26} {} → {}   (inbound to a served port)",
+                conn_who(c),
+                c.local,
+                c.remote
+            ));
+        } else {
+            lines.push(format!(
+                "{:<26} {} → {}",
+                conn_who(c),
+                c.local,
+                c.remote
+            ));
+        }
+    }
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(local: &str, remote: &str, pid: Option<u32>, comm: Option<&str>) -> Conn {
+        Conn {
+            proto: "tcp".into(),
+            local: local.into(),
+            remote: remote.into(),
+            inode: 0,
+            pid,
+            comm: comm.map(Into::into),
+        }
+    }
+
+    fn listener(local: &str) -> Listener {
+        Listener {
+            proto: "tcp".into(),
+            local: local.into(),
+            state: "LISTEN".into(),
+            inode: 0,
+            pid: Some(1),
+            comm: Some("srv".into()),
+            exe: None,
+        }
+    }
+
+    #[test]
+    fn loopback_pair_prints_once_from_client_end() {
+        let conns = vec![
+            conn("127.0.0.1:8080", "127.0.0.1:52341", Some(9), Some("llama-server")),
+            conn("127.0.0.1:52341", "127.0.0.1:8080", Some(7), Some("zen")),
+        ];
+        let listeners = vec![listener("127.0.0.1:8080")];
+        let lines = conn_lines(&conns, &listeners);
+        assert_eq!(lines.len(), 1, "pair must collapse to one line: {lines:?}");
+        assert!(lines[0].contains("zen(7)"), "{lines:?}");
+        assert!(lines[0].contains("served by llama-server(9)"), "{lines:?}");
+        assert!(lines[0].contains("127.0.0.1:8080"), "{lines:?}");
+    }
+
+    #[test]
+    fn external_connection_prints_with_owner() {
+        let conns = vec![conn(
+            "192.168.1.5:52000",
+            "1.2.3.4:443",
+            Some(3),
+            Some("firefox"),
+        )];
+        let lines = conn_lines(&conns, &[]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("firefox(3)"), "{lines:?}");
+        assert!(lines[0].contains("1.2.3.4:443"), "{lines:?}");
+    }
+
+    #[test]
+    fn inbound_to_served_port_is_marked() {
+        let conns = vec![conn(
+            "192.168.1.9:51000",
+            "192.168.1.5:22",
+            None,
+            None,
+        )];
+        let listeners = vec![listener("0.0.0.0:22")];
+        let lines = conn_lines(&conns, &listeners);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("inbound to a served port"), "{lines:?}");
+    }
+}
