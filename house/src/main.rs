@@ -20,7 +20,7 @@ mod words;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -486,16 +486,32 @@ fn cmd_status() -> Result<()> {
     Ok(())
 }
 
-fn aegis_state_line() -> String {
-    let p = paths::aegis_snapshot_path();
-    let snap = fs::read_to_string(&p)
+fn snapshot_table_family() -> (String, aegis::policy::Family) {
+    let snap = fs::read_to_string(paths::aegis_snapshot_path())
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     let table = snap
         .as_ref()
         .and_then(|v| v.get("table").and_then(|x| x.as_str()).map(String::from))
         .unwrap_or_else(|| "bulwark".into());
-    match aegis::table_state(&table, aegis::policy::Family::Inet) {
+    let family = snap
+        .as_ref()
+        .and_then(|v| v.get("family").and_then(|x| x.as_str()))
+        .map(|s| match s {
+            "Ip" => aegis::policy::Family::Ip,
+            "Ip6" => aegis::policy::Family::Ip6,
+            _ => aegis::policy::Family::Inet,
+        })
+        .unwrap_or(aegis::policy::Family::Inet);
+    (table, family)
+}
+
+fn aegis_state_line() -> String {
+    let (table, family) = snapshot_table_family();
+    let snap = fs::read_to_string(paths::aegis_snapshot_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    match aegis::table_state(&table, family) {
         aegis::TableState::Exists => {
             let ts = snap
                 .as_ref()
@@ -555,6 +571,7 @@ fn cmd_aegis(action: AegisCmd) -> Result<()> {
             deadman,
             no_deadman,
         } => {
+            profile_name_check(&profile)?;
             // Kernel wall needs root — ask for a password via sudo (never stored).
             if !paths::euid_root() {
                 let dead = deadman.to_string();
@@ -595,9 +612,13 @@ fn cmd_aegis(action: AegisCmd) -> Result<()> {
             // deadman helper path (already root when spawned from elevated apply)
             if let Ok(secs) = std::env::var("BULWARK_DEADMAN") {
                 let secs: u64 = secs.parse().unwrap_or(90);
-                let marker = std::env::var("BULWARK_CONFIRM_PATH")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| paths::confirm_marker_path());
+                if secs == 0 || secs > 3600 {
+                    bail!("deadman deadline is outside the allowed 1–3600 second range")
+                }
+                let marker = match std::env::var("BULWARK_CONFIRM_PATH") {
+                    Ok(raw) => trusted_deadman_marker(Path::new(&raw))?,
+                    Err(_) => paths::confirm_marker_path(),
+                };
                 for _ in 0..secs {
                     if marker.is_file() {
                         eprintln!("bulwark: deadman — confirm seen, keeping the wall");
@@ -609,7 +630,12 @@ fn cmd_aegis(action: AegisCmd) -> Result<()> {
             } else if !paths::euid_root() {
                 return elevate_and_reexec(&["aegis", "undo", "--table", &table]);
             }
-            aegis::flush_bulwark(&table, aegis::policy::Family::Inet)
+            let (snapshot_table, snapshot_family) = if table == "bulwark" {
+                snapshot_table_family()
+            } else {
+                (table.clone(), aegis::policy::Family::Inet)
+            };
+            aegis::flush_bulwark(&snapshot_table, snapshot_family)
                 .context("undo/flush")?;
             let _ = fs::remove_file(paths::aegis_snapshot_path());
             let _ = fs::remove_file(paths::confirm_marker_path());
@@ -1038,6 +1064,7 @@ fn cmd_profile(action: ProfileCmd) -> Result<()> {
                 bail!("profile '{name}' already exists — pick another name or delete it first");
             }
             let base_name = base.unwrap_or_else(|| "desktop".into());
+            profile_name_check(&base_name)?;
             let mut text = aegis::load_profile(&base_name)
                 .with_context(|| format!("base profile '{base_name}'"))?;
             for r in &rules {
@@ -1054,10 +1081,12 @@ fn cmd_profile(action: ProfileCmd) -> Result<()> {
             Ok(())
         }
         ProfileCmd::Show { name } => {
+            profile_name_check(&name)?;
             println!("{}", aegis::load_profile(&name)?);
             Ok(())
         }
         ProfileCmd::Delete { name } => {
+            profile_name_check(&name)?;
             let p = paths::user_profile_path(&name);
             if !p.is_file() {
                 bail!("no user profile '{name}' (bundled profiles cannot be deleted)");
@@ -1160,10 +1189,43 @@ fn cmd_port(action: PortCmd) -> Result<()> {
 /// user could have replaced — a trojaned ~/.local engine must not get root.
 fn trusted_engine_path() -> Option<std::path::PathBuf> {
     let candidate = std::path::PathBuf::from("/usr/local/lib/faeos/bulwark");
-    let md = std::fs::metadata(&candidate).ok()?;
-    if engine_metadata_is_trustworthy(&md) {
-        Some(candidate)
-    } else {
+    trusted_engine_path_from(&candidate)
+}
+
+fn trusted_engine_path_from(candidate: &std::path::Path) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let md = std::fs::symlink_metadata(candidate).ok()?;
+        if !engine_metadata_is_trustworthy(&md) {
+            return None;
+        }
+
+        let mut ancestor = std::path::PathBuf::from("/usr/local/lib/faeos");
+        loop {
+            let amd = std::fs::symlink_metadata(&ancestor).ok()?;
+            if !amd.is_dir()
+                || amd.file_type().is_symlink()
+                || amd.uid() != 0
+                || amd.mode() & 0o022 != 0
+            {
+                return None;
+            }
+            if ancestor == std::path::Path::new("/") {
+                break;
+            }
+            match ancestor.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => ancestor = parent.to_path_buf(),
+                _ => break,
+            }
+        }
+
+        Some(candidate.to_path_buf())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = candidate;
         None
     }
 }
@@ -1171,20 +1233,20 @@ fn trusted_engine_path() -> Option<std::path::PathBuf> {
 #[cfg(unix)]
 fn engine_metadata_is_trustworthy(md: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    md.is_file() && md.uid() == 0 && md.mode() & 0o022 == 0
+    md.is_file()
+        && !md.file_type().is_symlink()
+        && md.uid() == 0
+        && md.mode() & 0o022 == 0
 }
 
 /// Re-run this process under sudo. Password is handled by sudo — never stored.
 fn elevate_and_reexec(args: &[&str]) -> Result<()> {
     let exe = trusted_engine_path()
-        .or_else(|| std::env::current_exe().ok())
-        .context("current_exe")?;
-    let data = paths::data_dir();
+        .context("trusted engine missing or unsafe: install --system before privileged use")?;
     println!("✦ Permission needed to touch the wall.");
     println!("  Enter your password if asked — Bulwark does not store it.");
-    // `sudo VAR=val cmd` sets env for the child; sudo itself sets SUDO_USER/UID/GID.
+    // sudo itself sets SUDO_USER/UID/GID; no user-selectable state env is passed.
     let status = Command::new("sudo")
-        .arg(format!("BULWARK_DIR={}", data.display()))
         .arg(&exe)
         .args(args)
         .status()
@@ -1197,11 +1259,7 @@ fn elevate_and_reexec(args: &[&str]) -> Result<()> {
 }
 
 fn write_user_state(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        paths::chown_invoking_user(parent);
-    }
-    fs::write(path, bytes)?;
+    paths::atomic_write(path, bytes, 0o600)?;
     paths::chown_invoking_user(path);
     Ok(())
 }
@@ -1215,18 +1273,14 @@ fn append_rotated(path: &std::path::Path, text: &str) -> Result<()> {
         keep: 2,
     };
     crate::watch::rotate_if_needed_ret(path, &ret);
-    use std::io::Write;
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    f.write_all(text.as_bytes())?;
-    Ok(())
+
+    let mut bytes = match std::fs::read(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    bytes.extend_from_slice(text.as_bytes());
+    write_user_state(path, &bytes)
 }
 
 fn confirm_policy_persist() -> Result<()> {
@@ -1242,8 +1296,12 @@ fn confirm_policy_persist() -> Result<()> {
     };
     write_user_state(&paths::confirmed_policy_path(), text.as_bytes())?;
     if paths::euid_root() {
-        let _ = fs::create_dir_all(paths::system_state_dir());
-        let _ = fs::write(paths::system_confirmed_policy_path(), &text);
+        paths::ensure_dir_nofollow(paths::system_state_dir().as_path())?;
+        paths::atomic_write(
+            &paths::system_confirmed_policy_path(),
+            text.as_bytes(),
+            0o640,
+        )?;
     }
     Ok(())
 }
@@ -1266,20 +1324,39 @@ fn cmd_aegis_restore() -> Result<()> {
     })?;
     let res = aegis::apply_policy_text(&text, &paths::aegis_snapshot_path())
         .context("aegis restore failed")?;
-    fs::write(paths::policy_path(), &text)?;
-    fs::write(paths::confirmed_policy_path(), &text)?;
+    write_user_state(&paths::policy_path(), text.as_bytes())?;
+    write_user_state(&paths::confirmed_policy_path(), text.as_bytes())?;
     if paths::euid_root() {
-        let _ = fs::create_dir_all(paths::system_state_dir());
-        let _ = fs::write(paths::system_confirmed_policy_path(), &text);
+        paths::ensure_dir_nofollow(paths::system_state_dir().as_path())?;
+        paths::atomic_write(
+            &paths::system_confirmed_policy_path(),
+            text.as_bytes(),
+            0o640,
+        )?;
     }
     println!("✦ Aegis restored — {}", res.message);
     Ok(())
 }
 
+fn trusted_deadman_marker(marker: &Path) -> Result<PathBuf> {
+    if !marker.is_absolute() {
+        bail!("deadman confirm path must be absolute")
+    }
+    if marker.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        bail!("deadman confirm path must not contain ..")
+    }
+    let home = paths::invoking_home();
+    marker
+        .strip_prefix(&home)
+        .map(|_| marker.to_path_buf())
+        .map_err(|_| anyhow::anyhow!("deadman confirm path must be under the invoking user's home"))
+}
+
 /// Detached deadman watcher: runs `bulwark aegis undo` with the deadline in
 /// the environment. Exactly one caller spawns it per apply.
 fn deadman_spawn(secs: u64, marker: PathBuf) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = trusted_engine_path()
+        .context("trusted engine missing or unsafe: detached deadman refused")?;
     // Use a background shell-less approach: spawn ourselves with env
     let mut child = Command::new(exe);
     child
@@ -1404,7 +1481,8 @@ fn cmd_install(system: bool) -> Result<()> {
     }
 
     let unit_dir = dirs_user_unit()?;
-    let exe = std::env::current_exe()?.display().to_string();
+    paths::ensure_dir_nofollow(&unit_dir)?;
+    let exe = paths::systemd_escape_path(&std::env::current_exe()?)?;
     let service = format!(
         r#"[Unit]
 Description=Bulwark Sentinel (faeOS host watch — does not raise Aegis)
@@ -1431,8 +1509,8 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 "#;
-    fs::write(unit_dir.join("bulwark-sentinel.service"), service)?;
-    fs::write(unit_dir.join("bulwark-sentinel.timer"), timer)?;
+    paths::atomic_write(&unit_dir.join("bulwark-sentinel.service"), service.as_bytes(), 0o600)?;
+    paths::atomic_write(&unit_dir.join("bulwark-sentinel.timer"), timer.as_bytes(), 0o600)?;
     // Watch: continuous port activity journal (user session lifetime).
     let watch_service = format!(
         r#"[Unit]
@@ -1449,7 +1527,7 @@ RestartSec=10
 WantedBy=default.target
 "#
     );
-    fs::write(unit_dir.join("bulwark-watch.service"), watch_service)?;
+    paths::atomic_write(&unit_dir.join("bulwark-watch.service"), watch_service.as_bytes(), 0o600)?;
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .status();
@@ -1470,10 +1548,13 @@ WantedBy=default.target
 fn cmd_install_system() -> Result<()> {
     // Plant engine where the system unit can find it (not under $HOME).
     let lib = PathBuf::from("/usr/local/lib/faeos");
-    fs::create_dir_all(&lib)?;
+    paths::ensure_dir_nofollow(&lib)?;
     let dest = lib.join("bulwark");
-    let src = std::env::current_exe()?;
-    fs::copy(&src, &dest)?;
+    let src = trusted_engine_path()
+        .context("system install requires the trusted /usr/local/lib/faeos/bulwark engine")?;
+    if src != dest {
+        fs::copy(&src, &dest)?;
+    }
     // make executable + sudo-visible name (sudo PATH has /usr/local/bin, not ~/bin)
     #[cfg(unix)]
     {
@@ -1491,11 +1572,18 @@ fn cmd_install_system() -> Result<()> {
     }
 
     let sys = paths::system_state_dir();
-    fs::create_dir_all(&sys)?;
+    paths::ensure_dir_nofollow(&sys)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sys, fs::Permissions::from_mode(0o700))?;
+    }
     // Prefer already-confirmed user policy
     let user_confirmed = paths::confirmed_policy_path();
     if user_confirmed.is_file() {
-        fs::copy(&user_confirmed, paths::system_confirmed_policy_path())?;
+        let text = fs::read_to_string(&user_confirmed)?;
+        aegis::parse_policy(&text).context("confirmed policy is invalid")?;
+        paths::atomic_write(&paths::system_confirmed_policy_path(), text.as_bytes(), 0o640)?;
         println!(
             "✦ planted confirmed policy → {}",
             paths::system_confirmed_policy_path().display()
@@ -1504,7 +1592,7 @@ fn cmd_install_system() -> Result<()> {
         println!("✦ warn: no confirmed policy yet — raise Aegis + confirm, then re-run install --system");
     }
 
-    let exe = dest.display().to_string();
+    let exe = paths::systemd_escape_path(&dest)?;
     let unit_dir = PathBuf::from("/etc/systemd/system");
     let aegis_unit = format!(
         r#"[Unit]
@@ -1526,7 +1614,9 @@ StandardError=journal
 WantedBy=multi-user.target
 "#
     );
-    fs::write(unit_dir.join("bulwark-aegis.service"), aegis_unit)?;
+    paths::ensure_dir_nofollow(&unit_dir)?;
+    let unit_path = unit_dir.join("bulwark-aegis.service");
+    paths::atomic_write(&unit_path, aegis_unit.as_bytes(), 0o644)?;
     let _ = Command::new("systemctl").args(["daemon-reload"]).status();
     let st = Command::new("systemctl")
         .args(["enable", "--now", "bulwark-aegis.service"])
@@ -1587,6 +1677,12 @@ mod trust_tests {
     use super::*;
 
     #[cfg(unix)]
+    #[test]
+    fn missing_trusted_engine_is_refused_without_current_exe_fallback() {
+        let missing = std::env::temp_dir().join(format!("bulwark-missing-engine-{}", std::process::id()));
+        assert!(trusted_engine_path_from(&missing).is_none());
+    }
+
     #[test]
     fn engine_trust_requires_root_owner_and_tight_mode() {
         use std::os::unix::fs::PermissionsExt;

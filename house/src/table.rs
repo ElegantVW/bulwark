@@ -34,6 +34,29 @@ pub fn terminal_height() -> Option<usize> {
         .map(|ws| ws.ws_row as usize)
 }
 
+fn sanitize_cell(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn truncate(s: &str, cap: usize) -> String {
     if s.chars().count() <= cap {
         return s.to_string();
@@ -49,7 +72,7 @@ pub fn render_table(headers: &[&str], rows: &[Vec<String>], max_width: Option<us
     let mut w: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for r in rows {
         for (i, cell) in r.iter().enumerate().take(n) {
-            w[i] = w[i].max(cell.chars().count());
+            w[i] = w[i].max(sanitize_cell(cell).chars().count());
         }
     }
 
@@ -82,7 +105,8 @@ pub fn render_table(headers: &[&str], rows: &[Vec<String>], max_width: Option<us
         let mut s = String::from("│");
         for (i, wi) in w.iter().enumerate() {
             let c = cells.get(i).map(String::as_str).unwrap_or("");
-            s.push_str(&format!(" {:<width$} │", truncate(c, *wi), width = wi));
+            let safe = sanitize_cell(c);
+            s.push_str(&format!(" {:<width$} │", truncate(&safe, *wi), width = wi));
         }
         s
     };

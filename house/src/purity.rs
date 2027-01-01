@@ -36,7 +36,9 @@ pub fn default_roots() -> Vec<PathBuf> {
         PathBuf::from("/etc/shadow"),
         PathBuf::from("/etc/group"),
         PathBuf::from("/etc/sudoers"),
+        PathBuf::from("/etc/sudoers.d"),
         PathBuf::from("/etc/ssh"),
+        PathBuf::from("/usr/local/lib/faeos/bulwark"),
     ];
     let home = crate::paths::invoking_home();
     let bin = home.join("bin");
@@ -56,7 +58,13 @@ pub fn default_roots() -> Vec<PathBuf> {
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<FileRec> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to follow symlink in Purity scan",
+        ));
+    }
     let data = fs::read(path)?;
     let mut hasher = Sha256::new();
     hasher.update(&data);
@@ -131,13 +139,30 @@ pub fn build_baseline(roots: &[PathBuf]) -> (Baseline, Vec<String>) {
 }
 
 pub fn save_baseline(path: &Path, bl: &Baseline) -> std::io::Result<()> {
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p)?;
-    }
-    fs::write(path, serde_json::to_string_pretty(bl).unwrap())
+    let text = serde_json::to_string_pretty(bl).unwrap_or_else(|_| "{}".into());
+    crate::paths::atomic_write(path, text.as_bytes(), 0o600)?;
+    crate::paths::chown_invoking_user(path);
+    Ok(())
 }
 
 pub fn load_baseline(path: &Path) -> std::io::Result<Baseline> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::symlink_metadata(path)?;
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Purity baseline must be a regular file, not a symlink",
+            ));
+        }
+        if md.mode() & 0o777 != 0o600 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Purity baseline must have mode 0600",
+            ));
+        }
+    }
     let text = fs::read_to_string(path)?;
     Ok(serde_json::from_str(&text)?)
 }

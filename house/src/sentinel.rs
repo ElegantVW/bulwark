@@ -201,11 +201,10 @@ pub fn format_table(listeners: &[Listener]) -> String {
 }
 
 pub fn save_snapshot(path: &PathBuf, snap: &Snapshot) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(snap).unwrap_or_else(|_| "{}".into());
-    fs::write(path, text)
+    crate::paths::atomic_write(path, text.as_bytes(), 0o600)?;
+    crate::paths::chown_invoking_user(path);
+    Ok(())
 }
 
 // ── established connections (who owns the wire) ──────────────────────

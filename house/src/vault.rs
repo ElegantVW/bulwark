@@ -776,10 +776,10 @@ pub fn play_local(game: &str) -> Result<String> {
 // ── user unit (hardened) ─────────────────────────────────────────────
 
 pub fn install_unit() -> Result<String> {
-    let exe = std::env::current_exe()?.display().to_string();
-    let data = paths::data_dir().display().to_string();
+    let exe = paths::systemd_escape_path(&std::env::current_exe()?)?;
+    let data = paths::systemd_escape_path(&paths::data_dir())?;
     let unit_dir = crate::dirs_user_unit()?;
-    fs::create_dir_all(&unit_dir)?;
+    paths::ensure_dir_nofollow(&unit_dir)?;
     let service = format!(
         r#"[Unit]
 Description=Bulwark Vault (decoy doors + canary tripwires — unprivileged, zero egress)
@@ -803,7 +803,7 @@ WantedBy=default.target
 "#
     );
     let path = unit_dir.join("bulwark-vault.service");
-    fs::write(&path, service)?;
+    paths::atomic_write(&path, service.as_bytes(), 0o600)?;
     Ok(path.display().to_string())
 }
 

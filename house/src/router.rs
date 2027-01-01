@@ -150,11 +150,8 @@ pub fn load_weaves() -> Result<Vec<Weave>> {
 
 fn save_weaves(weaves: &[Weave]) -> Result<()> {
     let p = paths::router_weaves_path();
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-        paths::chown_invoking_user(parent);
-    }
-    fs::write(&p, serde_json::to_string_pretty(weaves)?)?;
+    let text = serde_json::to_string_pretty(weaves)?;
+    paths::atomic_write(&p, text.as_bytes(), 0o600)?;
     paths::chown_invoking_user(&p);
     Ok(())
 }
@@ -547,10 +544,8 @@ fn raise_router(lans: &[LanNet]) -> Result<RouterSyncResult> {
         ts: now(),
     };
     let rec_path = paths::router_sync_path();
-    if let Some(parent) = rec_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&rec_path, serde_json::to_string_pretty(&rec)?)?;
+    let text = serde_json::to_string_pretty(&rec)?;
+    paths::atomic_write(&rec_path, text.as_bytes(), 0o600)?;
     paths::chown_invoking_user(&rec_path);
 
     let gw = wan

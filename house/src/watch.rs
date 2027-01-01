@@ -19,8 +19,8 @@ use crate::sentinel::{self, Listener};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::time::Duration;
 
@@ -94,19 +94,18 @@ pub fn append_event(path: &Path, ev: &PortEvent) -> Result<()> {
 }
 
 pub fn append_event_ret(path: &Path, ev: &PortEvent, ret: &Retention) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        crate::paths::chown_invoking_user(parent);
-    }
     rotate_if_needed_ret(path, ret);
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600) // connection history + process paths are nobody's business
-        .open(path)?;
-    writeln!(f, "{}", ev.to_jsonl())?;
+    let mut bytes = match fs::read(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(ev.to_jsonl().as_bytes());
+    bytes.push(b'\n');
+    crate::paths::atomic_write(path, &bytes, 0o600)?;
     crate::paths::chown_invoking_user(path);
     Ok(())
 }

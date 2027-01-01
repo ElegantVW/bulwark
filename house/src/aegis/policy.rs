@@ -75,70 +75,82 @@ pub fn parse_policy(text: &str) -> Result<Policy> {
         }
         let lower = line.to_ascii_lowercase();
         let parts: Vec<&str> = lower.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
         match parts[0] {
             "table" => {
-                if parts.len() >= 2 {
-                    p.table = parts[1].to_string();
+                if parts.len() != 2 {
+                    bail!("line {}: table requires exactly one name", lineno + 1);
                 }
+                if parts[1].is_empty() || parts[1].len() > 256 || !parts[1].chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                    bail!("line {}: invalid table name", lineno + 1);
+                }
+                p.table = parts[1].to_string();
             }
             "family" => {
-                if parts.len() >= 2 {
-                    p.family = match parts[1] {
-                        "inet" => Family::Inet,
-                        "ip" => Family::Ip,
-                        "ip6" => Family::Ip6,
-                        o => bail!("line {}: unknown family {o}", lineno + 1),
-                    };
+                if parts.len() != 2 {
+                    bail!("line {}: family requires exactly one value", lineno + 1);
                 }
+                p.family = match parts[1] {
+                    "inet" => Family::Inet,
+                    "ip" => Family::Ip,
+                    "ip6" => Family::Ip6,
+                    o => bail!("line {}: unknown family {o}", lineno + 1),
+                };
             }
             "default" => {
-                if parts.len() >= 3 {
-                    let v = parse_verdict(parts[2])?;
-                    match parts[1] {
-                        "input" => p.default_input = v,
-                        "output" => p.default_output = v,
-                        "forward" => p.default_forward = v,
-                        o => bail!("line {}: unknown chain {o}", lineno + 1),
-                    }
+                if parts.len() != 3 {
+                    bail!("line {}: default requires chain and verdict", lineno + 1);
+                }
+                let v = parse_verdict(parts[2])?;
+                match parts[1] {
+                    "input" => p.default_input = v,
+                    "output" => p.default_output = v,
+                    "forward" => p.default_forward = v,
+                    o => bail!("line {}: unknown chain {o}", lineno + 1),
                 }
             }
             "allow" => {
-                if parts.len() >= 2 && parts[1] == "lo" {
-                    p.rules.push(Rule::AllowLo);
-                } else if parts.len() >= 2 && parts[1] == "established" {
-                    p.rules.push(Rule::AllowEstablished);
-                } else if parts.len() >= 4 && parts[1] == "in" {
-                    let proto = parse_proto(parts[2])?;
-                    let port: u16 = parts[3]
-                        .parse()
-                        .with_context(|| format!("line {}: bad port", lineno + 1))?;
-                    let mut from = None;
-                    if parts.len() >= 6 && parts[4] == "from" {
-                        from = Some(
-                            IpAddr::from_str(parts[5])
-                                .with_context(|| format!("line {}: bad from addr", lineno + 1))?,
-                        );
+                match parts.get(1).copied() {
+                    Some("lo") if parts.len() == 2 => p.rules.push(Rule::AllowLo),
+                    Some("established") if parts.len() == 2 => p.rules.push(Rule::AllowEstablished),
+                    Some("in") => {
+                        if parts.len() != 4 && parts.len() != 6 {
+                            bail!("line {}: allow in requires proto port [from addr]", lineno + 1);
+                        }
+                        let proto = parse_proto(parts[2])?;
+                        let port: u16 = parts[3]
+                            .parse()
+                            .with_context(|| format!("line {}: bad port", lineno + 1))?;
+                        let mut from = None;
+                        if parts.len() == 6 {
+                            if parts[4] != "from" {
+                                bail!("line {}: expected 'from' in allow in clause", lineno + 1);
+                            }
+                            from = Some(IpAddr::from_str(parts[5])
+                                .with_context(|| format!("line {}: bad from addr", lineno + 1))?);
+                        }
+                        p.rules.push(Rule::AllowIn { proto, port, from });
                     }
-                    p.rules.push(Rule::AllowIn { proto, port, from });
-                } else if parts.len() >= 4 && parts[1] == "out" {
-                    let proto = parse_proto(parts[2])?;
-                    let port: u16 = parts[3].parse().context("bad port")?;
-                    p.rules.push(Rule::AllowOut { proto, port });
-                } else {
-                    bail!("line {}: bad allow syntax", lineno + 1);
+                    Some("out") => {
+                        if parts.len() != 4 {
+                            bail!("line {}: allow out requires proto port", lineno + 1);
+                        }
+                        let proto = parse_proto(parts[2])?;
+                        let port: u16 = parts[3].parse()
+                            .with_context(|| format!("line {}: bad port", lineno + 1))?;
+                        p.rules.push(Rule::AllowOut { proto, port });
+                    }
+                    Some(_) => bail!("line {}: bad allow syntax", lineno + 1),
+                    None => bail!("line {}: allow requires a rule", lineno + 1),
                 }
             }
             "deny" => {
-                if parts.len() >= 4 && parts[1] == "in" {
-                    let proto = parse_proto(parts[2])?;
-                    let port: u16 = parts[3].parse().context("bad port")?;
-                    p.rules.push(Rule::DenyIn { proto, port });
-                } else {
-                    bail!("line {}: bad deny syntax", lineno + 1);
+                if parts.len() != 4 || parts[1] != "in" {
+                    bail!("line {}: deny requires 'in', proto, and port", lineno + 1);
                 }
+                let proto = parse_proto(parts[2])?;
+                let port: u16 = parts[3].parse()
+                    .with_context(|| format!("line {}: bad port", lineno + 1))?;
+                p.rules.push(Rule::DenyIn { proto, port });
             }
             other => bail!("line {}: unknown keyword {other}", lineno + 1),
         }
@@ -214,11 +226,25 @@ pub fn add_allow_in(text: &str, proto: &str, port: u16, from: Option<&str>) -> S
     if let Some(ip) = from {
         line.push_str(&format!(" from {ip}"));
     }
+
+    let deny_want = rule_tokens("deny", proto, port);
+    let mut text = text.to_string();
+    let mut cleaned = String::new();
+    for line_text in text.lines() {
+        let tokens = line_tokens(line_text);
+        if tokens.len() >= 4 && tokens[..4] == deny_want[..] {
+            continue;
+        }
+        cleaned.push_str(line_text);
+        cleaned.push('\n');
+    }
+    text = cleaned.trim_end().to_string();
+
     if text
         .lines()
         .any(|l| line_tokens(l) == line_tokens(&line))
     {
-        return text.to_string();
+        return if text.is_empty() { String::new() } else { text + "\n" };
     }
     let mut out = String::from(text.trim_end());
     out.push('\n');
@@ -278,6 +304,15 @@ mod tests {
         let t2 = add_allow_in(&t, "tcp", 8443, Some("192.168.42.7"));
         assert!(t2.contains("allow in tcp 8443 from 192.168.42.7"));
         assert_eq!(t2.matches("allow in tcp 8443").count(), 2);
+    }
+
+    #[test]
+    fn open_after_close_removes_deny() {
+        let closed = add_deny_in(BASE, "tcp", 8080);
+        let reopened = add_allow_in(&closed, "tcp", 8080, None);
+        assert!(!has_in_rule(&reopened, "deny", "tcp", 8080));
+        assert!(has_in_rule(&reopened, "allow", "tcp", 8080));
+        parse_policy(&reopened).expect("round-trip policy parses");
     }
 
     #[test]

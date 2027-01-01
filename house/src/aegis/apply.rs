@@ -68,16 +68,15 @@ fn apply_policy(policy: &Policy, policy_sha: &str, snapshot_path: &Path) -> Resu
     let fam = netlink::family_byte(policy.family);
     let table = policy.table.as_str();
 
-    // Best-effort delete of a previous table — outside the batch, because a
-    // missing table (ENOENT) must not abort the new apply.
-    let seq = nl.next_seq();
-    let _ = nl.send_ack(&netlink::msg_del_table(seq, fam, table));
+    // Replace the existing table inside the same batch so delete + install
+    // are atomic; batch failure leaves the prior wall untouched.
 
     // Everything else goes in one atomic batch: if any step NACKs, the kernel
     // rolls the whole table back — no half-applied firewall.
     let seq = nl.next_seq();
     let mut msgs: Vec<Vec<u8>> = Vec::new();
     msgs.push(netlink::batch_begin(seq));
+    msgs.push(netlink::msg_del_table(seq, fam, table));
     msgs.push(netlink::msg_new_table(seq, fam, table));
     for (name, hook, policy_v) in [
         (
@@ -116,7 +115,7 @@ fn apply_policy(policy: &Policy, policy_sha: &str, snapshot_path: &Path) -> Resu
 
     // Only record intent once the kernel actually holds the table.
     if let Some(parent) = snapshot_path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::paths::ensure_dir_nofollow(parent)?;
     }
     let snap = serde_json::json!({
         "table": policy.table,
@@ -124,7 +123,12 @@ fn apply_policy(policy: &Policy, policy_sha: &str, snapshot_path: &Path) -> Resu
         "ts": now(),
         "policy_sha256": policy_sha,
     });
-    fs::write(snapshot_path, serde_json::to_string_pretty(&snap)?)?;
+    crate::paths::atomic_write(
+        snapshot_path,
+        serde_json::to_string_pretty(&snap)?.as_bytes(),
+        0o600,
+    )?;
+    crate::paths::chown_invoking_user(snapshot_path);
 
     Ok(AegisApplyResult {
         ok: true,
@@ -178,10 +182,9 @@ fn build_rule_msgs(
 ) -> Result<()> {
     match rule {
         Rule::AllowLo => {
-            // meta iifname "lo" accept — on input and output
-            for chain in ["input", "output"] {
+            for (chain, kind) in [("input", netlink::NFT_META_IIFNAME), ("output", netlink::NFT_META_OIFNAME)] {
                 let mut exprs = Vec::new();
-                exprs.extend(netlink::expr_meta_iifname(netlink::NFT_REG_1));
+                exprs.extend(netlink::expr_meta_iifname_kind(netlink::NFT_REG_1, kind));
                 exprs.extend(netlink::expr_cmp_eq_str(netlink::NFT_REG_1, "lo"));
                 exprs.extend(netlink::expr_immediate_verdict(netlink::NF_ACCEPT));
                 msgs.push(netlink::msg_new_rule(seq, fam, table, chain, &exprs));
@@ -201,6 +204,17 @@ fn build_rule_msgs(
             exprs.extend(netlink::expr_cmp_neq_u32(netlink::NFT_REG_1, 0));
             exprs.extend(netlink::expr_immediate_verdict(netlink::NF_ACCEPT));
             msgs.push(netlink::msg_new_rule(seq, fam, table, "input", &exprs));
+
+            let mut out_exprs = Vec::new();
+            out_exprs.extend(netlink::expr_ct_state(netlink::NFT_REG_1));
+            out_exprs.extend(netlink::expr_bitwise_and_u32(
+                netlink::NFT_REG_1,
+                netlink::NFT_REG_1,
+                mask,
+            ));
+            out_exprs.extend(netlink::expr_cmp_neq_u32(netlink::NFT_REG_1, 0));
+            out_exprs.extend(netlink::expr_immediate_verdict(netlink::NF_ACCEPT));
+            msgs.push(netlink::msg_new_rule(seq, fam, table, "output", &out_exprs));
         }
         Rule::AllowIn { proto, port, from } => {
             let l4: u8 = match proto {
@@ -303,22 +317,13 @@ fn now() -> i64 {
 }
 
 pub fn load_bundled_profile(name: &str) -> Result<String> {
-    // search relative to executable and common faeos paths
-    let candidates = [
-        format!("policy/{name}.aegis"),
-        format!("bulwark/policy/{name}.aegis"),
-        format!(
-            "{}/faeos/bulwark/policy/{name}.aegis",
-            std::env::var("HOME").unwrap_or_default()
-        ),
-    ];
-    for c in candidates {
-        let p = Path::new(&c);
-        if p.is_file() {
-            return Ok(fs::read_to_string(p)?);
-        }
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        anyhow::bail!("invalid profile name")
     }
-    // embed defaults
     let embedded = match name {
         "strict" => include_str!("../../policy/strict.aegis"),
         "server-ssh" => include_str!("../../policy/server-ssh.aegis"),
@@ -334,6 +339,13 @@ pub fn load_bundled_profile(name: &str) -> Result<String> {
 /// still passes parse_policy before it ever reaches the kernel — same
 /// validation, same deadman, same confirm flow (TRUST: state poisoning law).
 pub fn load_profile(name: &str) -> Result<String> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        anyhow::bail!("invalid profile name")
+    }
     let user = crate::paths::user_profile_path(name);
     if user.is_file() {
         return Ok(fs::read_to_string(user)?);

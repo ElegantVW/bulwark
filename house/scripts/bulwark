@@ -12,19 +12,38 @@ if [[ -n "${SUDO_USER:-}" ]]; then
 fi
 
 CANDIDATES=(
-  "${BULWARK_BIN:-}"
-  "$USER_HOME/.local/lib/faeos/bulwark"
   /usr/local/lib/faeos/bulwark
-  "$USER_HOME/bulwark/target/release/bulwark"
-  "${BULWARK_ROOT:-}/target/release/bulwark"
 )
+if [[ -z "${SUDO_USER:-}" ]]; then
+  CANDIDATES+=(
+    "${BULWARK_BIN:-}"
+    "$USER_HOME/.local/lib/faeos/bulwark"
+    "$USER_HOME/bulwark/target/release/bulwark"
+    "${BULWARK_ROOT:-}/target/release/bulwark"
+  )
+fi
 here="$(cd "$(dirname "$0")" && pwd)"
-if [[ -x "$here/../target/release/bulwark" ]]; then
+if [[ -z "${SUDO_USER:-}" ]] && [[ -x "$here/../target/release/bulwark" ]]; then
   CANDIDATES+=("$here/../target/release/bulwark")
 fi
 
 for c in "${CANDIDATES[@]}"; do
   [[ -n "$c" && -x "$c" ]] || continue
+  if [[ -n "${SUDO_USER:-}" ]] && [[ "$c" == /usr/local/lib/faeos/bulwark ]]; then
+    [[ -f "$c" && ! -L "$c" ]] || continue
+    for d in /usr/local/lib/faeos /usr/local/lib /usr/local /usr /; do
+      owner="$(stat -c '%u' "$d" 2>/dev/null || true)"
+      mode="$(stat -c '%a' "$d" 2>/dev/null || true)"
+      [[ "$owner" == 0 ]] || continue 2
+      [[ "$mode" =~ ^[0-7]{3,4}$ ]] || continue 2
+      [[ $((8#$mode & 022)) == 0 ]] || continue 2
+    done
+    owner="$(stat -c '%u' "$c" 2>/dev/null || true)"
+    mode="$(stat -c '%a' "$c" 2>/dev/null || true)"
+    [[ "$owner" == 0 ]] || continue
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] || continue
+    [[ $((8#$mode & 022)) == 0 ]] || continue
+  fi
   exec "$c" "$@"
 done
 

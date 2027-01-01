@@ -73,7 +73,7 @@ pub const NFTA_PAYLOAD_DREG: u16 = 1;
 pub const NFTA_PAYLOAD_BASE: u16 = 2;
 pub const NFTA_PAYLOAD_OFFSET: u16 = 3;
 pub const NFTA_PAYLOAD_LEN: u16 = 4;
-pub const NFT_PAYLOAD_NETWORK_HEADER: u32 = 0;
+pub const NFT_PAYLOAD_NETWORK_HEADER: u32 = 1;
 pub const NFT_PAYLOAD_TRANSPORT_HEADER: u32 = 2;
 
 // immediate / verdict
@@ -724,9 +724,13 @@ pub fn expr_immediate_verdict(code: u32) -> Vec<u8> {
 }
 
 pub fn expr_meta_iifname(reg: u32) -> Vec<u8> {
+    expr_meta_iifname_kind(reg, NFT_META_IIFNAME)
+}
+
+pub fn expr_meta_iifname_kind(reg: u32, kind: u32) -> Vec<u8> {
     let mut data = Vec::new();
     data.extend(nla_put_u32(NFTA_META_DREG, reg));
-    data.extend(nla_put_u32(NFTA_META_KEY, NFT_META_IIFNAME));
+    data.extend(nla_put_u32(NFTA_META_KEY, kind));
     expr("meta", &data)
 }
 
